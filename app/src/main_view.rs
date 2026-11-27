@@ -235,7 +235,10 @@ impl MainView {
         // Open the first readable text channel.
         let first = guild.and_then(|g| {
             let s = self.client.store.read();
-            s.guild_channels(g).into_iter().find(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement)).map(|c| c.id)
+            s.guild_channels(g)
+                .into_iter()
+                .find(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement) && s.can_view(c))
+                .map(|c| c.id)
         });
         match first {
             Some(ch) => self.select_channel(ch, cx),
@@ -972,12 +975,25 @@ impl MainView {
             None => "Direct Messages".into(),
         };
         let show_hidden = self.plugins.is_enabled("ShowHiddenChannels");
-        let _ = show_hidden; // channel permission filtering lands with the permissions module
         let rows: Vec<AnyElement> = match self.guild {
-            Some(g) => s
-                .guild_channels(g)
+            Some(g) => {
+                let all = s.guild_channels(g);
+                // Hide what we can't see (or grey it out with ShowHiddenChannels),
+                // and categories left empty.
+                let visible: Vec<_> = all
+                    .iter()
+                    .copied()
+                    .filter(|c| c.kind == ChannelKind::Category || show_hidden || s.can_view(c))
+                    .collect();
+                let visible: Vec<_> = visible
+                    .iter()
+                    .copied()
+                    .filter(|c| c.kind != ChannelKind::Category || visible.iter().any(|x| x.parent_id == Some(c.id)))
+                    .collect();
+                visible
                 .into_iter()
                 .map(|ch| {
+                    let locked = !s.can_view(ch);
                     let id = ch.id;
                     let name = ch.name.clone().unwrap_or_default();
                     match ch.kind {
@@ -1038,6 +1054,7 @@ impl MainView {
                                 .children(members)
                                 .into_any_element()
                         }
+                        _ if locked => channel_row(("ch", id.0), format!("🔒 {name}"), false, false, 0, cx).opacity(0.5).into_any_element(),
                         _ => {
                             let selected = self.channel == Some(id);
                             let unread = s.is_unread(ch);
@@ -1048,7 +1065,8 @@ impl MainView {
                         }
                     }
                 })
-                .collect(),
+                .collect()
+            }
             None => s
                 .dms()
                 .into_iter()
@@ -1151,7 +1169,7 @@ impl MainView {
     fn render_message(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let Some(ch) = self.channel else { return div().into_any_element() };
-        let (msg, grouped, blocks, reply_preview) = {
+        let (msg, grouped, blocks, reply_preview, author_name, author_color) = {
             let s = self.client.store.read();
             let Some(list) = s.messages.get(&ch) else { return div().into_any_element() };
             let Some(m) = list.get(ix) else { return div().into_any_element() };
@@ -1163,7 +1181,8 @@ impl MainView {
                 let short: String = r.content.chars().take(80).collect();
                 format!("↪ {} {}", r.author.display_name(), format::resolve(&short, &s, None))
             });
-            (m.clone(), grouped, blocks, reply)
+            let (author_name, author_color) = s.author_style(m);
+            (m.clone(), grouped, blocks, reply, author_name, author_color)
         };
         let deco = self.plugins.decorate(&msg);
         if deco.hidden {
@@ -1183,7 +1202,15 @@ impl MainView {
                     .flex()
                     .items_baseline()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(msg.author.display_name().to_string()))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(author_color.map(dc_themes::Color).unwrap_or(t.header)))
+                            .child(author_name),
+                    )
+                    .when(self.plugins.is_enabled("ShowMeYourName") && msg.author.global_name.is_some(), |d| {
+                        d.child(div().text_sm().text_color(c(t.muted)).child(format!("@{}", msg.author.username)))
+                    })
                     .when(msg.author.bot, |d| d.child(div().px_1().rounded_sm().bg(c(t.accent)).text_xs().text_color(c(t.on_accent)).child("APP")))
                     .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(msg.id))),
             );

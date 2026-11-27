@@ -233,6 +233,36 @@ impl ChannelKind {
     }
 }
 
+/// Permission overwrite on a channel (type 0 = role, 1 = member).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Overwrite {
+    pub id: Snowflake,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub allow: String,
+    #[serde(default)]
+    pub deny: String,
+}
+
+/// The parts of a guild member that come attached to messages.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PartialMember {
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<Snowflake>,
+}
+
+pub mod perm {
+    pub const ADMINISTRATOR: u64 = 1 << 3;
+    pub const VIEW_CHANNEL: u64 = 1 << 10;
+    pub const SEND_MESSAGES: u64 = 1 << 11;
+    pub const CONNECT: u64 = 1 << 20;
+    pub const STREAM: u64 = 1 << 9;
+    pub const ALL: u64 = u64::MAX;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Channel {
     pub id: Snowflake,
@@ -262,6 +292,8 @@ pub struct Channel {
     pub recipient_ids: Vec<Snowflake>,
     #[serde(default)]
     pub owner_id: Option<Snowflake>,
+    #[serde(default)]
+    pub permission_overwrites: Vec<Overwrite>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -376,6 +408,8 @@ pub struct Message {
     pub referenced_message: Option<Box<Message>>,
     #[serde(default)]
     pub nonce: Option<serde_json::Value>,
+    #[serde(default)]
+    pub member: Option<PartialMember>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

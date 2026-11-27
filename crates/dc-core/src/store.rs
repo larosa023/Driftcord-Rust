@@ -46,6 +46,8 @@ pub struct State {
     pub relationships: HashMap<Snowflake, u8>,
     /// Raw `user_settings_proto` and friends, kept for settings screens.
     pub user_settings: Value,
+    /// guild → our role ids
+    pub my_roles: HashMap<Snowflake, Vec<Snowflake>>,
 }
 
 impl State {
@@ -73,6 +75,76 @@ impl State {
             out.extend(all.iter().copied().filter(|c| c.parent_id == Some(cat.id)));
         }
         out
+    }
+
+    fn parse_bits(s: &str) -> u64 {
+        s.parse().unwrap_or(0)
+    }
+
+    /// Our effective permissions in a channel (DMs: everything).
+    pub fn permissions(&self, channel: &Channel) -> u64 {
+        let Some(gid) = channel.guild_id else { return perm::ALL };
+        let Some(g) = self.guilds.get(&gid) else { return perm::ALL };
+        let Some(me) = self.me.as_ref().map(|u| u.id) else { return perm::ALL };
+        if g.owner_id == Some(me) {
+            return perm::ALL;
+        }
+        // Not loaded yet: don't hide anything.
+        let Some(my_roles) = self.my_roles.get(&gid) else { return perm::ALL };
+        let role_bits = |id: Snowflake| g.roles.iter().find(|r| r.id == id).map(|r| Self::parse_bits(&r.permissions)).unwrap_or(0);
+        let mut base = role_bits(gid); // @everyone has the guild's id
+        for r in my_roles {
+            base |= role_bits(*r);
+        }
+        if base & perm::ADMINISTRATOR != 0 {
+            return perm::ALL;
+        }
+        // Threads inherit from their parent.
+        let ch = if channel.kind.is_thread() {
+            channel.parent_id.and_then(|p| self.channels.get(&p)).unwrap_or(channel)
+        } else {
+            channel
+        };
+        let ow = &ch.permission_overwrites;
+        let mut p = base;
+        if let Some(o) = ow.iter().find(|o| o.id == gid) {
+            p &= !Self::parse_bits(&o.deny);
+            p |= Self::parse_bits(&o.allow);
+        }
+        let (mut allow, mut deny) = (0u64, 0u64);
+        for o in ow.iter().filter(|o| o.kind == 0 && my_roles.contains(&o.id)) {
+            allow |= Self::parse_bits(&o.allow);
+            deny |= Self::parse_bits(&o.deny);
+        }
+        p &= !deny;
+        p |= allow;
+        if let Some(o) = ow.iter().find(|o| o.kind == 1 && o.id == me) {
+            p &= !Self::parse_bits(&o.deny);
+            p |= Self::parse_bits(&o.allow);
+        }
+        p
+    }
+
+    pub fn can_view(&self, channel: &Channel) -> bool {
+        self.permissions(channel) & perm::VIEW_CHANNEL != 0
+    }
+
+    /// Display name and role color for a message author.
+    pub fn author_style(&self, msg: &Message) -> (String, Option<u32>) {
+        let name = msg
+            .member
+            .as_ref()
+            .and_then(|m| m.nick.clone())
+            .unwrap_or_else(|| msg.author.display_name().to_string());
+        let color = msg.guild_id.and_then(|g| self.guilds.get(&g)).and_then(|g| {
+            let roles = &msg.member.as_ref()?.roles;
+            g.roles
+                .iter()
+                .filter(|r| r.color != 0 && roles.contains(&r.id))
+                .max_by_key(|r| r.position)
+                .map(|r| r.color)
+        });
+        (name, color)
     }
 
     pub fn is_unread(&self, channel: &Channel) -> bool {
@@ -193,8 +265,19 @@ impl Store {
                         s.users.insert(u.id, u);
                     }
                 }
+                let mut guild_ids = Vec::new();
                 for g in d["guilds"].as_array().into_iter().flatten() {
+                    if let Ok(id) = serde_json::from_value::<Snowflake>(g["id"].clone()) {
+                        guild_ids.push(id);
+                    }
                     s.insert_guild(g.clone());
+                }
+                // merged_members[i] holds our member object for guilds[i].
+                for (i, members) in d["merged_members"].as_array().into_iter().flatten().enumerate() {
+                    if let (Some(gid), Some(m)) = (guild_ids.get(i), members.as_array().and_then(|a| a.first())) {
+                        let roles: Vec<Snowflake> = serde_json::from_value(m["roles"].clone()).unwrap_or_default();
+                        s.my_roles.insert(*gid, roles);
+                    }
                 }
                 // Respect the user's folder order when present.
                 if let Some(folders) = d["user_settings"]["guild_folders"].as_array() {
@@ -261,6 +344,15 @@ impl Store {
                     }
                 } else {
                     s.insert_guild(d.clone());
+                    let me = s.me.as_ref().map(|u| u.id);
+                    if let (Ok(gid), Some(me)) = (serde_json::from_value::<Snowflake>(d["id"].clone()), me) {
+                        for m in d["members"].as_array().into_iter().flatten() {
+                            if serde_json::from_value::<Snowflake>(m["user"]["id"].clone()).ok() == Some(me) {
+                                let roles = serde_json::from_value(m["roles"].clone()).unwrap_or_default();
+                                s.my_roles.insert(gid, roles);
+                            }
+                        }
+                    }
                 }
                 Change::Guilds
             }
@@ -422,6 +514,16 @@ impl Store {
                 }
                 Change::Relationships
             }
+            "GUILD_MEMBER_UPDATE" => {
+                let me = s.me.as_ref().map(|u| u.id);
+                let Ok(uid) = serde_json::from_value::<Snowflake>(d["user"]["id"].clone()) else { return };
+                let Ok(gid) = serde_json::from_value::<Snowflake>(d["guild_id"].clone()) else { return };
+                if Some(uid) == me {
+                    let roles: Vec<Snowflake> = serde_json::from_value(d["roles"].clone()).unwrap_or_default();
+                    s.my_roles.insert(gid, roles);
+                }
+                Change::Channels(Some(gid))
+            }
             "RELATIONSHIP_REMOVE" => {
                 if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
                     s.relationships.remove(&id);
@@ -493,6 +595,48 @@ mod tests {
         }
         st.apply("MESSAGE_DELETE", &json!({ "id": "700", "channel_id": "101" }));
         assert!(st.read().messages[&Snowflake(101)].is_empty());
+    }
+
+    #[test]
+    fn permissions_hide_denied_channels() {
+        let st = Store::default();
+        st.apply(
+            "READY",
+            &json!({
+                "user": { "id": "1", "username": "me" },
+                "guilds": [{
+                    "id": "10", "owner_id": "99",
+                    "properties": { "name": "G" },
+                    "roles": [
+                        { "id": "10", "name": "@everyone", "permissions": "1024" },
+                        { "id": "20", "name": "Mods", "permissions": "0", "color": 255, "position": 2 }
+                    ],
+                    "channels": [
+                        { "id": "100", "type": 0, "name": "open" },
+                        { "id": "101", "type": 0, "name": "staff", "permission_overwrites": [
+                            { "id": "10", "type": 0, "allow": "0", "deny": "1024" },
+                            { "id": "20", "type": 0, "allow": "1024", "deny": "0" }
+                        ]},
+                        { "id": "102", "type": 0, "name": "secret", "permission_overwrites": [
+                            { "id": "10", "type": 0, "allow": "0", "deny": "1024" }
+                        ]}
+                    ]
+                }],
+                "merged_members": [[{ "user_id": "1", "roles": ["20"] }]]
+            }),
+        );
+        let s = st.read();
+        let v = |id: u64| s.can_view(&s.channels[&Snowflake(id)]);
+        assert!(v(100));
+        assert!(v(101));
+        assert!(!v(102));
+        let msg: Message = serde_json::from_value(json!({
+            "id": "5", "channel_id": "100", "guild_id": "10",
+            "author": { "id": "2", "username": "bob" },
+            "member": { "nick": "Bobby", "roles": ["20"] }
+        }))
+        .unwrap();
+        assert_eq!(s.author_style(&msg), ("Bobby".to_string(), Some(255)));
     }
 
     #[test]

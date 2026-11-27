@@ -22,6 +22,14 @@ pub enum Change {
     Presence(Snowflake),
     ReadState(Snowflake),
     Relationships,
+    Members(Snowflake),
+}
+
+/// One row of a server's member list sidebar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListItem {
+    Group { id: String, count: u64 },
+    Member { user: Snowflake, nick: Option<String>, roles: Vec<Snowflake>, status: Status },
 }
 
 #[derive(Default)]
@@ -48,6 +56,8 @@ pub struct State {
     pub user_settings: Value,
     /// guild → our role ids
     pub my_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    /// guild → member list rows (from GUILD_MEMBER_LIST_UPDATE)
+    pub member_lists: HashMap<Snowflake, Vec<Option<ListItem>>>,
 }
 
 impl State {
@@ -524,6 +534,91 @@ impl Store {
                 }
                 Change::Channels(Some(gid))
             }
+            "GUILD_MEMBER_LIST_UPDATE" => {
+                let Ok(gid) = serde_json::from_value::<Snowflake>(d["guild_id"].clone()) else { return };
+                let parse_item = |s: &mut State, v: &Value| -> Option<ListItem> {
+                    if let Some(g) = v.get("group") {
+                        return Some(ListItem::Group {
+                            id: g["id"].as_str().unwrap_or_default().to_string(),
+                            count: g["count"].as_u64().unwrap_or(0),
+                        });
+                    }
+                    let m = v.get("member")?;
+                    let user: User = serde_json::from_value(m["user"].clone()).ok()?;
+                    let id = user.id;
+                    s.users.insert(id, user);
+                    let status = serde_json::from_value(m["presence"]["status"].clone()).unwrap_or_default();
+                    s.presence.insert(id, status);
+                    Some(ListItem::Member {
+                        user: id,
+                        nick: m["nick"].as_str().map(String::from),
+                        roles: serde_json::from_value(m["roles"].clone()).unwrap_or_default(),
+                        status,
+                    })
+                };
+                for o in d["ops"].as_array().into_iter().flatten() {
+                    match o["op"].as_str().unwrap_or_default() {
+                        "SYNC" => {
+                            let start = o["range"][0].as_u64().unwrap_or(0) as usize;
+                            let items: Vec<Option<ListItem>> =
+                                o["items"].as_array().into_iter().flatten().map(|v| parse_item(&mut s, v)).collect();
+                            let list = s.member_lists.entry(gid).or_default();
+                            if list.len() < start + items.len() {
+                                list.resize(start + items.len(), None);
+                            }
+                            for (i, it) in items.into_iter().enumerate() {
+                                list[start + i] = it;
+                            }
+                        }
+                        "INSERT" => {
+                            let idx = o["index"].as_u64().unwrap_or(0) as usize;
+                            let it = parse_item(&mut s, &o["item"]);
+                            let list = s.member_lists.entry(gid).or_default();
+                            list.insert(idx.min(list.len()), it);
+                        }
+                        "UPDATE" => {
+                            let idx = o["index"].as_u64().unwrap_or(0) as usize;
+                            let it = parse_item(&mut s, &o["item"]);
+                            let list = s.member_lists.entry(gid).or_default();
+                            if idx < list.len() {
+                                list[idx] = it;
+                            }
+                        }
+                        "DELETE" => {
+                            let idx = o["index"].as_u64().unwrap_or(0) as usize;
+                            let list = s.member_lists.entry(gid).or_default();
+                            if idx < list.len() {
+                                list.remove(idx);
+                            }
+                        }
+                        "INVALIDATE" => {
+                            let (a, b) = (o["range"][0].as_u64().unwrap_or(0) as usize, o["range"][1].as_u64().unwrap_or(0) as usize);
+                            let list = s.member_lists.entry(gid).or_default();
+                            for i in a..=b.min(list.len().saturating_sub(1)) {
+                                list[i] = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Group counts come separately; refresh group rows.
+                if let Some(groups) = d["groups"].as_array() {
+                    let counts: HashMap<String, u64> = groups
+                        .iter()
+                        .map(|g| (g["id"].as_str().unwrap_or_default().to_string(), g["count"].as_u64().unwrap_or(0)))
+                        .collect();
+                    if let Some(list) = s.member_lists.get_mut(&gid) {
+                        for it in list.iter_mut().flatten() {
+                            if let ListItem::Group { id, count } = it {
+                                if let Some(c) = counts.get(id) {
+                                    *count = *c;
+                                }
+                            }
+                        }
+                    }
+                }
+                Change::Members(gid)
+            }
             "RELATIONSHIP_REMOVE" => {
                 if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
                     s.relationships.remove(&id);
@@ -637,6 +732,30 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(s.author_style(&msg), ("Bobby".to_string(), Some(255)));
+    }
+
+    #[test]
+    fn member_list_sync_and_updates() {
+        let st = Store::default();
+        ready(&st);
+        st.apply("GUILD_MEMBER_LIST_UPDATE", &json!({
+            "guild_id": "10", "id": "everyone",
+            "groups": [{ "id": "online", "count": 2 }],
+            "ops": [{ "op": "SYNC", "range": [0, 99], "items": [
+                { "group": { "id": "online", "count": 2 } },
+                { "member": { "user": { "id": "2", "username": "friend" }, "roles": [], "presence": { "status": "online" } } },
+                { "member": { "user": { "id": "3", "username": "c" }, "roles": [], "presence": { "status": "dnd" } } }
+            ]}]
+        }));
+        st.apply("GUILD_MEMBER_LIST_UPDATE", &json!({
+            "guild_id": "10", "id": "everyone", "groups": [{ "id": "online", "count": 1 }],
+            "ops": [{ "op": "DELETE", "index": 2 }]
+        }));
+        let s = st.read();
+        let list = &s.member_lists[&Snowflake(10)];
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], Some(ListItem::Group { id: "online".into(), count: 1 }));
+        assert!(matches!(&list[1], Some(ListItem::Member { user, status: Status::Online, .. }) if user.0 == 2));
     }
 
     #[test]

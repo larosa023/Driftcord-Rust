@@ -65,6 +65,8 @@ pub struct MainView {
     pending_watch: Option<String>,
     picker: Option<Vec<dc_voice::screen::Source>>,
     stream_quality: &'static str,
+    show_members: bool,
+    profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subs: Vec<gpui::Subscription>,
@@ -194,6 +196,8 @@ impl MainView {
             pending_watch: None,
             picker: None,
             stream_quality: "720p30",
+            show_members: true,
+            profile: None,
             _voice_ticker: None,
             _tasks: tasks,
             _subs: subs,
@@ -252,6 +256,9 @@ impl MainView {
 
     fn select_channel(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
         self.channel = Some(ch);
+        if let Some(g) = self.guild {
+            self.client.gateway.subscribe_members(&g.to_string(), &ch.to_string());
+        }
         self.reply_to = None;
         self.editing = None;
         let loaded = self.client.store.read().messages.contains_key(&ch);
@@ -392,6 +399,186 @@ impl MainView {
             }
         })
         .detach();
+    }
+
+    fn open_profile(&mut self, user: Snowflake, cx: &mut Context<Self>) {
+        self.profile = Some((user, None));
+        let rest = self.client.rest.clone();
+        let guild = self.guild;
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.profile(user, guild).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Some(p), Ok(v)) = (this.profile.as_mut(), r) {
+                    if p.0 == user {
+                        p.1 = Some(v);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn message_user(&mut self, user: Snowflake, cx: &mut Context<Self>) {
+        self.profile = None;
+        let rest = self.client.rest.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(ch) = runtime::spawn(async move { rest.open_dm(user).await }).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.guild = None;
+                    this.select_channel(ch.id, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_members(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let g = self.guild?;
+        if !self.show_members || self.watching.is_some() {
+            return None;
+        }
+        let s = self.client.store.read();
+        let guild = s.guilds.get(&g);
+        let rows: Vec<AnyElement> = s
+            .member_lists
+            .get(&g)
+            .map(|l| {
+                l.iter()
+                    .flatten()
+                    .map(|it| match it {
+                        dc_core::store::ListItem::Group { id, count } => {
+                            let name = guild
+                                .and_then(|g| g.roles.iter().find(|r| r.id.to_string() == *id))
+                                .map(|r| r.name.clone())
+                                .unwrap_or_else(|| id.clone());
+                            div()
+                                .pt_4()
+                                .px_4()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c(t.muted))
+                                .child(format!("{} — {count}", name.to_uppercase()))
+                                .into_any_element()
+                        }
+                        dc_core::store::ListItem::Member { user, nick, roles, status } => {
+                            let u = s.users.get(user);
+                            let name = nick.clone().or_else(|| u.map(|u| u.display_name().to_string())).unwrap_or_default();
+                            let color = guild.and_then(|g| {
+                                g.roles.iter().filter(|r| r.color != 0 && roles.contains(&r.id)).max_by_key(|r| r.position).map(|r| r.color)
+                            });
+                            let avatar = u.map(|u| u.avatar_url(64)).unwrap_or_default();
+                            let uid = *user;
+                            div()
+                                .id(("member", user.0))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .mx_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(c(t.hover)))
+                                .when(*status == dc_core::Status::Offline, |d| d.opacity(0.4))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .child(ui::avatar(avatar, 32.))
+                                        .child(div().absolute().bottom_0().right_0().child(status_dot(*status, cx))),
+                                )
+                                .child(div().flex_1().truncate().text_color(c(color.map(dc_themes::Color).unwrap_or(t.muted))).child(name))
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_profile(uid, cx)))
+                                .into_any_element()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(
+            div()
+                .id("members")
+                .w(px(240.))
+                .h_full()
+                .flex_none()
+                .bg(c(t.sidebar))
+                .overflow_y_scroll()
+                .pb_4()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_profile(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let (uid, data) = self.profile.clone()?;
+        let s = self.client.store.read();
+        let user = data
+            .as_ref()
+            .and_then(|d| serde_json::from_value::<dc_core::User>(d["user"].clone()).ok())
+            .or_else(|| s.users.get(&uid).cloned())
+            .unwrap_or_default();
+        let bio = data.as_ref().and_then(|d| d["user_profile"]["bio"].as_str().or(d["user"]["bio"].as_str()).map(String::from)).unwrap_or_default();
+        let pronouns = data.as_ref().and_then(|d| d["user_profile"]["pronouns"].as_str().map(String::from)).unwrap_or_default();
+        let is_me = s.me.as_ref().map(|m| m.id) == Some(uid);
+        let status = s.presence.get(&uid).copied().unwrap_or_default();
+        drop(s);
+        Some(
+            div()
+                .id("profile-backdrop")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ca(dc_themes::Color(0x000000), 0.5))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.profile = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("profile-card")
+                        .w(px(340.))
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .bg(c(t.surface))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().h(px(60.)).bg(c(t.accent)))
+                        .child(
+                            div()
+                                .px_4()
+                                .mt(px(-40.))
+                                .child(div().relative().w(px(84.)).child(ui::avatar(user.avatar_url(160), 80.)).child(
+                                    div().absolute().bottom_0().right_0().child(status_dot(status, cx)),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_4()
+                                .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(c(t.header)).child(user.display_name().to_string()))
+                                .child(div().text_sm().text_color(c(t.muted)).child(format!("@{}", user.username)))
+                                .when(!pronouns.is_empty(), |d| d.child(div().text_sm().text_color(c(t.muted)).child(pronouns)))
+                                .when(!bio.is_empty(), |d| {
+                                    d.child(div().mt_2().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).child("ABOUT ME"))
+                                        .child(div().text_sm().text_color(c(t.text)).child(bio))
+                                })
+                                .when(data.is_none(), |d| d.child(div().text_xs().text_color(c(t.muted)).child("Loading profile…")))
+                                .when(!is_me, |d| {
+                                    d.child(ui::button("dm-user", "Message", cx).mt_3().on_click(cx.listener(move |this, _, _, cx| this.message_user(uid, cx))))
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn start_edit(&mut self, msg: &Message, window: &mut Window, cx: &mut Context<Self>) {
@@ -1287,7 +1474,13 @@ impl MainView {
         let gutter: AnyElement = if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
-            ui::avatar(msg.author.avatar_url(80), 40.).into_any_element()
+            let author = msg.author.id;
+            div()
+                .id(("author", msg.id.0))
+                .cursor_pointer()
+                .child(ui::avatar(msg.author.avatar_url(80), 40.))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_profile(author, cx)))
+                .into_any_element()
         };
 
         let _ = window;
@@ -1385,6 +1578,24 @@ impl MainView {
                     .border_color(c(t.border))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
                     .when(!topic.is_empty(), |d| d.child(div().flex_1().truncate().text_sm().text_color(c(t.muted)).child(topic)))
+                    .when(!is_dm, |d| {
+                        let on = self.show_members;
+                        d.child(div().flex_1()).child(
+                            div()
+                                .id("toggle-members")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(if on { c(t.header) } else { c(t.muted) })
+                                .hover(|d| d.bg(c(t.hover)))
+                                .child("👥")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_members = !on;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(is_dm, |d| {
                         let ch = self.channel.unwrap();
                         d.child(div().flex_1()).child(
@@ -1510,7 +1721,9 @@ impl Render for MainView {
                 Some(v) => v,
                 None => self.render_chat(cx).into_any_element(),
             })
+            .children(self.render_members(cx))
             .children(self.render_picker(cx))
+            .children(self.render_profile(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }
 }
@@ -1593,6 +1806,17 @@ fn channel_row(
                 .child(label),
         )
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn status_dot(status: dc_core::Status, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    let color = match status {
+        dc_core::Status::Online => t.success,
+        dc_core::Status::Idle => t.warning,
+        dc_core::Status::Dnd => t.danger,
+        _ => t.muted,
+    };
+    div().size(px(12.)).rounded_full().border_2().border_color(c(t.sidebar)).bg(c(color))
 }
 
 fn icon_toggle(id: &'static str, label: &'static str, active: bool, cx: &App) -> gpui::Stateful<gpui::Div> {

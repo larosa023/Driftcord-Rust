@@ -114,6 +114,15 @@ impl GatewayHandle {
     pub fn voice_state(&self, guild: Option<String>, channel: Option<String>, mute: bool, deaf: bool) {
         self.send(GatewayCommand::VoiceState { guild_id: guild, channel_id: channel, self_mute: mute, self_deaf: deaf, self_video: false });
     }
+    /// Subscribe to a server's member list for `channel` (rows 0–99).
+    pub fn subscribe_members(&self, guild: &str, channel: &str) {
+        let mut channels = serde_json::Map::new();
+        channels.insert(channel.to_string(), json!([[0, 99]]));
+        self.send(GatewayCommand::Raw(json!({
+            "op": op::GUILD_SUBSCRIPTIONS,
+            "d": { "guild_id": guild, "typing": true, "activities": true, "threads": true, "channels": channels }
+        })));
+    }
     pub fn close(&self) {
         self.send(GatewayCommand::Close);
     }

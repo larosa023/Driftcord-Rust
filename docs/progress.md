@@ -18,13 +18,13 @@ The single public release is cut when every box is checked.
 - [x] App: login screen, server rail, channel list with categories/unreads/mentions, DM list, voice members, chat with grouping, replies, edits, attachments, embeds, reactions, typing, infinite history scroll, settings (themes, plugins, updates, log out)
 
 ## To do
-- [ ] Captcha popup (WebView2) for password login
+- [x] Captcha window (WebView2 + hCaptcha) for password login
 - [x] Markdown: bold, italic, underline, strikethrough, spoilers, inline code, code blocks, quotes, headings, subtext, lists, links and masked links, mentions
 - [ ] Custom emoji shown as images inline; spoiler click-to-reveal
 - [x] File uploads (button and drag-and-drop)
 - [ ] Multi-line composer, emoji/GIF/sticker pickers, paste images, mentions autocomplete, slash commands
 - [x] Permissions (hide unreadable channels; ShowHiddenChannels plugin), server nicknames, role colors
-- [ ] Member list, profiles
+- [x] Member list (live, with role groups and presence), profile cards with bio and Message button
 - [ ] Threads & forums views, pins, search UI, polls, friends page, notifications, mute settings
 - [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting
 - [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails

@@ -237,7 +237,7 @@ mod win {
             }
             self.last = Some(Instant::now());
             let (w, h) = (frame.width(), frame.height());
-            let mut fb = frame.buffer()?;
+            let fb = frame.buffer()?;
             let mut scratch = std::mem::take(&mut self.buf);
             let rgba = fb.as_nopadding_buffer(&mut scratch).to_vec();
             self.buf = scratch;

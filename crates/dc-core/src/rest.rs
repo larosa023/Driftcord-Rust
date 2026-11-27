@@ -302,6 +302,14 @@ impl Rest {
         self.get(&format!("/guilds/{guild}/messages/search?content={q}")).await
     }
 
+    pub async fn profile(&self, user: Snowflake, guild: Option<Snowflake>) -> Result<Value, RestError> {
+        let mut path = format!("/users/{user}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+        if let Some(g) = guild {
+            path.push_str(&format!("&guild_id={g}"));
+        }
+        self.get(&path).await
+    }
+
     /// Ring the other people in a DM / group DM call.
     pub async fn ring(&self, channel: Snowflake) -> Result<(), RestError> {
         self.send(Method::POST, &format!("/channels/{channel}/call/ring"), |b| b.json(&json!({ "recipients": null })))

@@ -6,7 +6,6 @@ members = ["app", "crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/larosa023/Driftcord-Rust"
 
 [workspace.dependencies]
 dc-core = { path = "crates/dc-core" }

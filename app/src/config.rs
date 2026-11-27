@@ -27,6 +27,10 @@ pub struct Settings {
     pub ui_scale: f32,
     #[serde(default)]
     pub compact: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]

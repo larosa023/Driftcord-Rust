@@ -18,6 +18,7 @@ enum Tab {
     Voice,
     Plugins,
     Updates,
+    Windows,
     Account,
 }
 
@@ -261,6 +262,48 @@ impl SettingsView {
             )
     }
 
+    fn render_windows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let tray = self.settings.close_to_tray;
+        let startup = self.settings.start_with_windows;
+        let row = |title: &'static str, note: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_color(c(t.header)).child(title))
+                .child(div().text_sm().text_color(c(t.muted)).child(note))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Windows Settings", cx))
+            .child(
+                div().flex().items_center().justify_between().p_3().rounded_md().bg(c(t.surface))
+                    .child(row("Close to tray", "Closing the window keeps Driftcord running in the tray."))
+                    .child(ui::toggle("tray", tray, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.close_to_tray = !tray;
+                        this.settings.save();
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div().flex().items_center().justify_between().p_3().rounded_md().bg(c(t.surface))
+                    .child(row("Open on startup", "Start Driftcord minimized when you sign in to Windows."))
+                    .child(ui::toggle("startup", startup, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        match crate::desktop::set_start_with_windows(!startup) {
+                            Ok(()) => {
+                                this.settings.start_with_windows = !startup;
+                                this.settings.save();
+                            }
+                            Err(e) => this.notice = Some(e.into()),
+                        }
+                        cx.notify();
+                    }))),
+            )
+            .children(self.notice.clone().map(|n| div().text_sm().text_color(c(t.muted)).child(n)))
+    }
+
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -279,12 +322,13 @@ fn section_title(text: &'static str, cx: &gpui::App) -> impl IntoElement {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Voice, "Voice & Audio"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Account, "My Account")];
+        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Voice, "Voice & Audio"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Windows, "Windows Settings"), (Tab::Account, "My Account")];
         let content = match self.tab {
             Tab::Appearance => self.render_appearance(cx).into_any_element(),
             Tab::Voice => self.render_voice(cx).into_any_element(),
             Tab::Plugins => self.render_plugins(cx).into_any_element(),
             Tab::Updates => self.render_updates(cx).into_any_element(),
+            Tab::Windows => self.render_windows(cx).into_any_element(),
             Tab::Account => self.render_account(cx).into_any_element(),
         };
         div()

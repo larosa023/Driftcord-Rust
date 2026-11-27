@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
+mod desktop;
 mod format;
 mod http;
 mod input;
@@ -33,12 +34,40 @@ struct Root {
     screen: Screen,
     plugins: Arc<dc_plugins::Registry>,
     _sub: Option<gpui::Subscription>,
+    _tray_task: Option<gpui::Task<()>>,
 }
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let plugins = dc_plugins::Registry::new(Some(config::plugins_file()));
-        let mut this = Self { screen: Screen::Starting, plugins, _sub: None };
+        let mut this = Self { screen: Screen::Starting, plugins, _sub: None, _tray_task: None };
+
+        // Tray icon + close-to-tray (Windows).
+        if let Some(tray) = desktop::Tray::new() {
+            window.on_window_should_close(cx, |window, _cx| {
+                if config::Settings::load().close_to_tray {
+                    desktop::hide(window);
+                    false
+                } else {
+                    true
+                }
+            });
+            this._tray_task = Some(cx.spawn_in(window, async move |_, cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                match tray.poll() {
+                    Some(desktop::TrayAction::Open) => {
+                        let _ = cx.update(|window, _| desktop::show(window));
+                    }
+                    Some(desktop::TrayAction::Quit) => {
+                        let _ = cx.update(|_, cx| cx.quit());
+                    }
+                    None => {}
+                }
+            }));
+        }
+        if std::env::args().any(|a| a == "--minimized") && config::Settings::load().close_to_tray {
+            desktop::hide(window);
+        }
         match dc_core::auth::load_token() {
             Some(token) => this.show_main(token, window, cx),
             None => this.show_login(window, cx),
@@ -79,6 +108,12 @@ impl Render for Root {
 }
 
 fn main() {
+    // One copy at a time: a second launch just brings the first to the front.
+    let instance = single_instance::SingleInstance::new("driftcord-rust-instance").ok();
+    if instance.as_ref().is_some_and(|i| !i.is_single()) {
+        desktop::focus_existing();
+        return;
+    }
     let settings = config::Settings::load();
 
     Application::new().with_http_client(http::ImageHttp::new()).run(move |cx: &mut App| {
@@ -91,7 +126,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Driftcord".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(desktop::WINDOW_TITLE.into()), ..Default::default() }),
                 window_min_size: Some(size(px(940.), px(500.))),
                 ..Default::default()
             },

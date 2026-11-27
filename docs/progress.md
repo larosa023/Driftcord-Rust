@@ -23,11 +23,13 @@ The single public release is cut when every box is checked.
 - [ ] Custom emoji shown as images inline; spoiler click-to-reveal
 - [x] File uploads (button and drag-and-drop)
 - [ ] Multi-line composer, emoji/GIF/sticker pickers, paste images, mentions autocomplete, slash commands
-- [ ] Permissions (hide unreadable channels; ShowHiddenChannels plugin), member list, profiles, roles colors
+- [x] Permissions (hide unreadable channels; ShowHiddenChannels plugin), server nicknames, role colors
+- [ ] Member list, profiles
 - [ ] Threads & forums views, pins, search UI, polls, friends page, notifications, mute settings
 - [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting
 - [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails
 - [ ] Remaining UI-flag plugins wired; more Vencord ports
-- [ ] Tray, close-to-tray, start with Windows, single instance, window state, keybinds
+- [x] Tray icon, close-to-tray, open on startup (minimized), single instance
+- [ ] Remember window size/position, global keybinds
 - [ ] Installer + Hangar integration
 - [ ] Real-account test pass by Anthony (login, chat, calls, streaming)

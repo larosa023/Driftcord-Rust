@@ -56,6 +56,9 @@ pub struct State {
     pub user_settings: Value,
     /// guild → our role ids
     pub my_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    /// Muted servers and channels.
+    pub muted_guilds: std::collections::HashSet<Snowflake>,
+    pub muted_channels: std::collections::HashSet<Snowflake>,
     /// user → platforms they're online on ("desktop", "mobile", "web")
     pub client_status: HashMap<Snowflake, Vec<String>>,
     /// user → when you became friends (ISO 8601)
@@ -191,6 +194,37 @@ impl State {
             self.users.insert(u.id, u);
         }
         self.channels.insert(c.id, c);
+    }
+
+    fn apply_guild_settings(&mut self, e: &Value) {
+        if let Ok(g) = serde_json::from_value::<Snowflake>(e["guild_id"].clone()) {
+            if e["muted"].as_bool() == Some(true) {
+                self.muted_guilds.insert(g);
+            } else {
+                self.muted_guilds.remove(&g);
+            }
+        }
+        let overrides: Vec<Value> = match &e["channel_overrides"] {
+            Value::Array(a) => a.clone(),
+            Value::Object(m) => m.iter().map(|(k, v)| { let mut v = v.clone(); v["channel_id"] = Value::String(k.clone()); v }).collect(),
+            _ => vec![],
+        };
+        for o in overrides {
+            if let Ok(c) = serde_json::from_value::<Snowflake>(o["channel_id"].clone()) {
+                if o["muted"].as_bool() == Some(true) {
+                    self.muted_channels.insert(c);
+                } else {
+                    self.muted_channels.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// Muted directly, or its server or category is muted.
+    pub fn is_muted(&self, channel: &Channel) -> bool {
+        self.muted_channels.contains(&channel.id)
+            || channel.parent_id.is_some_and(|p| self.muted_channels.contains(&p))
+            || channel.guild_id.is_some_and(|g| self.muted_guilds.contains(&g))
     }
 
     fn insert_guild(&mut self, raw: Value) {
@@ -343,6 +377,10 @@ impl Store {
                     }
                 }
                 s.user_settings = d["user_settings"].clone();
+                let entries = d["user_guild_settings"]["entries"].as_array().or_else(|| d["user_guild_settings"].as_array()).cloned().unwrap_or_default();
+                for e in entries {
+                    s.apply_guild_settings(&e);
+                }
                 Change::Ready
             }
             "READY_SUPPLEMENTAL" => {
@@ -648,6 +686,21 @@ impl Store {
                 }
                 Change::Members(gid)
             }
+            "USER_GUILD_SETTINGS_UPDATE" => {
+                s.apply_guild_settings(d);
+                Change::Channels(serde_json::from_value(d["guild_id"].clone()).ok())
+            }
+            "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => {
+                let add = name.ends_with("ADD");
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                let Ok(mid) = serde_json::from_value::<Snowflake>(d["message_id"].clone()) else { return };
+                let mine = serde_json::from_value::<Snowflake>(d["user_id"].clone()).ok() == s.me.as_ref().map(|u| u.id);
+                let answer = d["answer_id"].as_u64().unwrap_or(0) as u32;
+                if let Some(poll) = s.messages.get_mut(&ch).and_then(|l| l.iter_mut().find(|m| m.id == mid)).and_then(|m| m.poll.as_mut()) {
+                    poll.apply_vote(answer, add, mine);
+                }
+                Change::Messages(ch)
+            }
             "RELATIONSHIP_REMOVE" => {
                 if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
                     s.relationships.remove(&id);
@@ -785,6 +838,26 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0], Some(ListItem::Group { id: "online".into(), count: 1 }));
         assert!(matches!(&list[1], Some(ListItem::Member { user, status: Status::Online, .. }) if user.0 == 2));
+    }
+
+    #[test]
+    fn mute_and_poll_votes() {
+        let st = Store::default();
+        ready(&st);
+        st.apply("USER_GUILD_SETTINGS_UPDATE", &json!({ "guild_id": "10", "muted": false, "channel_overrides": [{ "channel_id": "100", "muted": true }] }));
+        {
+            let s = st.read();
+            assert!(s.is_muted(&s.channels[&Snowflake(101)])); // via its category
+            assert!(!s.is_muted(&s.channels[&Snowflake(103)]));
+        }
+        st.add_history(Snowflake(101), vec![serde_json::from_value(json!({
+            "id": "800", "channel_id": "101", "author": { "id": "2", "username": "f" },
+            "poll": { "question": { "text": "Pizza?" }, "answers": [{ "answer_id": 1, "poll_media": { "text": "Yes" } }] }
+        })).unwrap()]);
+        st.apply("MESSAGE_POLL_VOTE_ADD", &json!({ "user_id": "1", "channel_id": "101", "message_id": "800", "answer_id": 1 }));
+        let s = st.read();
+        let poll = s.messages[&Snowflake(101)][0].poll.clone().unwrap();
+        assert_eq!(poll.count(1), (1, true));
     }
 
     #[test]

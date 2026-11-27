@@ -1,6 +1,7 @@
 //! Discord protocol core for Driftcord-Rust.
 
 pub mod auth;
+pub mod commands;
 pub mod gateway;
 pub mod identity;
 pub mod model;

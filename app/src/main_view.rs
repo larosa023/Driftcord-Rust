@@ -1,7 +1,7 @@
 //! The logged-in window: server rail, channel list, chat, and settings.
 
 use crate::format;
-use crate::input::{Submitted, TextInput};
+use crate::input::{Completed, PastedImage, Submitted, TextInput};
 use crate::runtime;
 use crate::settings_view::SettingsView;
 use crate::theme::{c, ca, tokens};
@@ -76,6 +76,13 @@ pub struct MainView {
     revealed: HashSet<Snowflake>,
     /// Full-size image viewer: (url, zoomed)
     viewer: Option<(String, bool)>,
+    gif_search: Entity<TextInput>,
+    /// GIF picker: None = closed, Some(None) = loading
+    gifs: Option<Option<Vec<serde_json::Value>>>,
+    stickers_open: bool,
+    /// guild (None = DMs) → slash commands
+    commands: std::collections::HashMap<Option<Snowflake>, Vec<serde_json::Value>>,
+    notice: Option<SharedString>,
     raw: Option<String>,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
@@ -93,19 +100,31 @@ impl MainView {
             runtime::spawn(Client::start(token, "en-US", Some(filter))).await
         });
 
-        let composer = cx.new(|cx| TextInput::new(cx, "Message"));
+        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline());
+        let gif_search = cx.new(|cx| TextInput::new(cx, "Search Tenor"));
         let search = cx.new(|cx| TextInput::new(cx, "Search"));
         let subs = vec![
             cx.subscribe(&search, |this, _, _: &Submitted, cx| this.run_search(cx)),
+            cx.subscribe(&composer, |this, _, _: &Completed, cx| this.accept_suggestion(0, cx)),
+            cx.subscribe(&composer, |this, _, ev: &PastedImage, cx| this.upload_bytes(ev.0.clone(), ev.1.clone(), cx)),
+            cx.subscribe(&gif_search, |this, _, _: &Submitted, cx| this.load_gifs(cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
                 cx.notify();
             }),
             cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx)),
             cx.observe(&composer, |this, composer, cx| {
-                if !composer.read(cx).text().is_empty() {
+                let text = composer.read(cx).text();
+                if !text.is_empty() {
                     this.maybe_send_typing(cx);
                 }
+                if text.starts_with('/') {
+                    this.ensure_commands(cx);
+                }
+                if this.notice.is_some() && !text.starts_with('/') {
+                    this.notice = None;
+                }
+                cx.notify();
             }),
         ];
 
@@ -225,6 +244,11 @@ impl MainView {
             emoji_for: None,
             revealed: HashSet::new(),
             viewer: None,
+            gif_search,
+            gifs: None,
+            stickers_open: false,
+            commands: Default::default(),
+            notice: None,
             raw: None,
             profile: None,
             _voice_ticker: None,
@@ -388,6 +412,30 @@ impl MainView {
             return;
         }
 
+        if let Some(rest_of) = text.trim_start().strip_prefix('/') {
+            let (name, args) = rest_of.split_once(char::is_whitespace).unwrap_or((rest_of, ""));
+            let cmd = self.commands.get(&self.guild).and_then(|l| l.iter().find(|c| c["name"].as_str() == Some(name)).cloned());
+            if let Some(cmd) = cmd {
+                match dc_core::commands::parse_options(&cmd, args) {
+                    Ok(options) => {
+                        let session = self.client.store.read().session_id.clone().unwrap_or_default();
+                        let guild = self.guild;
+                        runtime::handle().spawn(async move {
+                            if let Err(e) = rest.run_command(&cmd, options, guild, ch, &session).await {
+                                tracing::warn!("command failed: {e}");
+                            }
+                        });
+                        self.notice = None;
+                    }
+                    Err(e) => {
+                        self.notice = Some(e.into());
+                        self.composer.update(cx, |c, cx| c.set_text(text.clone(), cx));
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
         let mut out = Outgoing { content: text, reply_to: self.reply_to.take(), reply_mention: true };
         if !self.plugins.before_send(&mut out) {
             return;
@@ -419,6 +467,18 @@ impl MainView {
                 if let Err(e) = rest.send_files(ch, &caption, files).await {
                     tracing::warn!("upload failed: {e}");
                 }
+            }
+        });
+    }
+
+    fn upload_bytes(&mut self, name: String, data: Vec<u8>, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let caption = self.composer.read(cx).text();
+        self.composer.update(cx, |c, cx| c.clear(cx));
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            if let Err(e) = rest.send_files(ch, &caption, vec![(name, data)]).await {
+                tracing::warn!("upload failed: {e}");
             }
         });
     }
@@ -479,6 +539,300 @@ impl MainView {
         .detach();
     }
 
+    // ── Composer extras: autocomplete, GIFs, stickers ───────────────────────
+
+    /// The word being typed before the cursor, if it's an @, : or / token.
+    fn current_token(&self, cx: &App) -> Option<(char, std::ops::Range<usize>, String)> {
+        let input = self.composer.read(cx);
+        let text = input.text();
+        let cur = input.cursor().min(text.len());
+        let before = &text[..cur];
+        let start = before.rfind(|c: char| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
+        let word = &before[start..];
+        let first = word.chars().next()?;
+        match first {
+            '@' | ':' if word.len() >= 2 => Some((first, start..cur, word[1..].to_lowercase())),
+            '/' if start == 0 => Some(('/', start..cur, word[1..].to_lowercase())),
+            _ => None,
+        }
+    }
+
+    /// (label, replacement, image url)
+    fn suggestions(&self, cx: &App) -> Vec<(String, String, Option<String>)> {
+        let Some((kind, _, q)) = self.current_token(cx) else { return vec![] };
+        let s = self.client.store.read();
+        let mut out = Vec::new();
+        match kind {
+            '@' => {
+                let mut seen = HashSet::new();
+                let mut push = |u: &dc_core::User, out: &mut Vec<(String, String, Option<String>)>| {
+                    if seen.insert(u.id) && (u.username.to_lowercase().starts_with(&q) || u.display_name().to_lowercase().starts_with(&q)) {
+                        out.push((format!("{} @{}", u.display_name(), u.username), format!("<@{}> ", u.id), Some(u.avatar_url(32))));
+                    }
+                };
+                if let Some(list) = self.guild.and_then(|g| s.member_lists.get(&g)) {
+                    for it in list.iter().flatten() {
+                        if let dc_core::store::ListItem::Member { user, .. } = it {
+                            if let Some(u) = s.users.get(user) {
+                                push(u, &mut out);
+                            }
+                        }
+                    }
+                }
+                if let Some(msgs) = self.channel.and_then(|c| s.messages.get(&c)) {
+                    for m in msgs.iter().rev() {
+                        push(&m.author, &mut out);
+                    }
+                }
+                if let Some(ch) = self.channel.and_then(|c| s.channels.get(&c)) {
+                    for u in ch.recipient_ids.iter().filter_map(|u| s.users.get(u)) {
+                        push(u, &mut out);
+                    }
+                }
+            }
+            ':' => {
+                let guilds = self.guild.into_iter().chain(s.guild_order.iter().copied());
+                for g in guilds.filter_map(|g| s.guilds.get(&g)) {
+                    for e in &g.emojis {
+                        let (Some(id), Some(name)) = (e.id, e.name.as_ref()) else { continue };
+                        if name.to_lowercase().starts_with(&q) {
+                            out.push((format!(":{name}:"), format!("{} ", crate::emoji::custom_tag(name, id.0, e.animated)), Some(crate::emoji::custom_url(id.0, e.animated, 32))));
+                        }
+                    }
+                }
+            }
+            _ => {
+                for c in self.commands.get(&self.guild).into_iter().flatten() {
+                    let name = c["name"].as_str().unwrap_or_default();
+                    if c["type"].as_u64().unwrap_or(1) == 1 && name.starts_with(&q) {
+                        let opts: Vec<String> = c["options"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str().map(|n| format!("{n}:"))).collect();
+                        let desc = c["description"].as_str().unwrap_or_default();
+                        out.push((format!("/{name} {} — {desc}", opts.join(" ")), format!("/{name} "), None));
+                    }
+                }
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
+    fn accept_suggestion(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some((_, range, _)) = self.current_token(cx) else { return };
+        let Some((_, replacement, _)) = self.suggestions(cx).into_iter().nth(ix) else { return };
+        self.composer.update(cx, |c, cx| c.replace_range(range, &replacement, cx));
+        cx.notify();
+    }
+
+    fn ensure_commands(&mut self, cx: &mut Context<Self>) {
+        let key = self.guild;
+        if self.commands.contains_key(&key) {
+            return;
+        }
+        self.commands.insert(key, vec![]);
+        let rest = self.client.rest.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.command_index(key).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.commands.insert(key, r.unwrap_or_default());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let items = self.suggestions(cx);
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .mb_1()
+                .p_1()
+                .rounded_md()
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(t.border))
+                .children(items.into_iter().enumerate().map(|(i, (label, _, image))| {
+                    div()
+                        .id(("sugg", i))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(i == 0, |d| d.bg(c(t.selected)))
+                        .hover(|d| d.bg(c(t.hover)))
+                        .children(image.map(|u| img(u).size(px(20.)).rounded_full()))
+                        .child(div().truncate().text_sm().text_color(c(t.text)).child(label))
+                        .on_click(cx.listener(move |this, _, _, cx| this.accept_suggestion(i, cx)))
+                }))
+                .child(div().px_2().text_xs().text_color(c(t.muted)).child("Tab to pick the highlighted one"))
+                .into_any_element(),
+        )
+    }
+
+    fn toggle_gifs(&mut self, cx: &mut Context<Self>) {
+        if self.gifs.is_some() {
+            self.gifs = None;
+            cx.notify();
+            return;
+        }
+        self.stickers_open = false;
+        self.load_gifs(cx);
+    }
+
+    fn load_gifs(&mut self, cx: &mut Context<Self>) {
+        let q = self.gif_search.read(cx).text();
+        self.gifs = Some(None);
+        let rest = self.client.rest.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.gifs(&q).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.gifs.is_some() {
+                    this.gifs = Some(Some(r.unwrap_or_default()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_gif(&mut self, url: String, cx: &mut Context<Self>) {
+        self.gifs = None;
+        let Some(ch) = self.channel else { return };
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.send_message(ch, &url, None).await;
+        });
+        cx.notify();
+    }
+
+    fn send_sticker(&mut self, sticker: Snowflake, cx: &mut Context<Self>) {
+        self.stickers_open = false;
+        let Some(ch) = self.channel else { return };
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.send_sticker(ch, sticker).await;
+        });
+        cx.notify();
+    }
+
+    fn render_gif_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let gifs = self.gifs.clone()?;
+        let cells: Vec<AnyElement> = gifs
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let preview = g["gif_src"].as_str().or(g["src"].as_str()).or(g["preview"].as_str())?.to_string();
+                let url = g["url"].as_str().unwrap_or(&preview).to_string();
+                Some(
+                    div()
+                        .id(("gif", i))
+                        .w(px(190.))
+                        .h(px(120.))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .child(img(preview).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.send_gif(url.clone(), cx)))
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        Some(picker_shell("gif-picker", cx)
+            .child(div().p_2().child(div().px_2().py_1().rounded_md().bg(c(t.rail)).child(self.gif_search.clone())))
+            .child(
+                div()
+                    .id("gif-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(gifs.is_none(), |d| d.child(div().text_color(c(t.muted)).child("Loading…")))
+                    .children(cells),
+            )
+            .child(div().px_3().pb_2().text_xs().text_color(c(t.muted)).child("Powered by Tenor"))
+            .into_any_element())
+    }
+
+    fn render_sticker_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        if !self.stickers_open {
+            return None;
+        }
+        let s = self.client.store.read();
+        let order: Vec<Snowflake> = self.guild.into_iter().chain(s.guild_order.iter().copied().filter(|g| Some(*g) != self.guild)).collect();
+        let stickers: Vec<dc_core::Sticker> = order.iter().filter_map(|g| s.guilds.get(g)).flat_map(|g| g.stickers.clone()).filter(|st| st.url(160).is_some()).collect();
+        drop(s);
+        let empty = stickers.is_empty();
+        Some(picker_shell("sticker-picker", cx)
+            .child(
+                div()
+                    .id("sticker-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(empty, |d| d.child(div().text_color(c(t.muted)).child("Your servers have no stickers.")))
+                    .children(stickers.into_iter().map(|st| {
+                        let id = st.id;
+                        div()
+                            .id(("sticker", id.0))
+                            .size(px(90.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(c(t.hover)))
+                            .child(img(st.url(160).unwrap_or_default()).size_full().object_fit(gpui::ObjectFit::Contain))
+                            .on_click(cx.listener(move |this, _, _, cx| this.send_sticker(id, cx)))
+                    })),
+            )
+            .into_any_element())
+    }
+
+    fn vote(&mut self, ch: Snowflake, msg: Snowflake, poll: &dc_core::Poll, answer: u32) {
+        // Toggle this answer; keep others when multiselect.
+        let mut chosen: Vec<u32> = if poll.allow_multiselect {
+            poll.answers.iter().map(|a| a.answer_id).filter(|id| poll.count(*id).1).collect()
+        } else {
+            vec![]
+        };
+        if poll.count(answer).1 {
+            chosen.retain(|a| *a != answer);
+        } else {
+            chosen.push(answer);
+        }
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.vote(ch, msg, &chosen).await;
+        });
+    }
+
+    fn toggle_mute(&mut self, guild: Snowflake, channel: Option<Snowflake>) {
+        let muted = {
+            let s = self.client.store.read();
+            match channel {
+                Some(c) => s.muted_channels.contains(&c),
+                None => s.muted_guilds.contains(&guild),
+            }
+        };
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.set_muted(guild, channel, !muted).await;
+        });
+    }
+
     // ── Friends, pins, search, notifications ────────────────────────────────
 
     fn maybe_notify(&self, d: &serde_json::Value) {
@@ -492,7 +846,8 @@ impl MainView {
         let chan = s.channels.get(&m.channel_id);
         let is_dm = chan.is_some_and(|c| c.kind.is_dm());
         let mentioned = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)) || m.mention_everyone;
-        if looking || !(is_dm || mentioned) {
+        let muted = chan.is_some_and(|c| s.is_muted(c)) && !me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me));
+        if looking || muted || !(is_dm || mentioned) {
             return;
         }
         let where_ = match chan {
@@ -1881,7 +2236,8 @@ impl MainView {
                         _ if locked => channel_row(("ch", id.0), format!("🔒 {name}"), false, false, 0, cx).opacity(0.5).into_any_element(),
                         kind => {
                             let selected = self.channel == Some(id);
-                            let unread = s.is_unread(ch);
+                            let muted = s.is_muted(ch);
+                            let unread = s.is_unread(ch) && !muted;
                             let mentions = s.mentions.get(&id).copied().unwrap_or(0);
                             let icon = match kind {
                                 ChannelKind::Forum | ChannelKind::Media => "💬",
@@ -1909,6 +2265,7 @@ impl MainView {
                             div()
                                 .child(
                                     channel_row(("ch", id.0), format!("{icon} {name}"), selected, unread, mentions, cx)
+                                        .when(muted && !selected, |d| d.opacity(0.5))
                                         .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx))),
                                 )
                                 .children(threads)
@@ -2002,8 +2359,19 @@ impl MainView {
                     .border_color(c(t.border))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(t.header))
-                    .truncate()
-                    .child(title),
+                    .child(div().flex_1().truncate().child(title))
+                    .when_some(self.guild, |d, g| {
+                        let muted = self.client.store.read().muted_guilds.contains(&g);
+                        d.child(
+                            div()
+                                .id("mute-guild")
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(if muted { c(t.danger) } else { c(t.muted) })
+                                .child(if muted { "🔕" } else { "🔔" })
+                                .on_click(cx.listener(move |this, _, _, _| this.toggle_mute(g, None))),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2172,6 +2540,59 @@ impl MainView {
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
             }
+        }
+        for st in &msg.sticker_items {
+            body = body.child(match st.url(320) {
+                Some(u) => img(u).size(px(160.)).into_any_element(),
+                None => div().text_color(c(t.muted)).child(format!("[sticker: {}]", st.name)).into_any_element(),
+            });
+        }
+        if let Some(poll) = msg.poll.clone() {
+            let total: u32 = poll.answers.iter().map(|a| poll.count(a.answer_id).0).sum();
+            let closed = poll.results.as_ref().is_some_and(|r| r.is_finalized);
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .w(px(440.))
+                .rounded_lg()
+                .bg(c(t.surface))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(poll.question.text.clone().unwrap_or_default()))
+                .child(div().text_xs().text_color(c(t.muted)).child(if poll.allow_multiselect { "Select one or more answers" } else { "Select one answer" }));
+            for a in &poll.answers {
+                let (count, mine) = poll.count(a.answer_id);
+                let pct = if total > 0 { count as f32 / total as f32 } else { 0.0 };
+                let label = format!("{}{}", a.poll_media.emoji.as_ref().and_then(|e| e.name.clone()).map(|e| format!("{e} ")).unwrap_or_default(), a.poll_media.text.clone().unwrap_or_default());
+                let answer = a.answer_id;
+                let p2 = poll.clone();
+                card = card.child(
+                    div()
+                        .id(("poll", msg.id.0.wrapping_add(answer as u64)))
+                        .relative()
+                        .h(px(36.))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(if mine { c(t.accent) } else { c(t.border) })
+                        .when(!closed, |d| d.cursor_pointer())
+                        .child(div().absolute().left_0().top_0().h_full().w(gpui::relative(pct)).bg(ca(t.accent, 0.25)))
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .child(div().text_color(c(t.text)).child(label))
+                                .child(div().text_sm().text_color(c(t.muted)).child(format!("{count} · {:.0}%", pct * 100.0))),
+                        )
+                        .when(!closed, |d| d.on_click(cx.listener(move |this, _, _, _| this.vote(ch, msg_id, &p2, answer)))),
+                );
+            }
+            card = card.child(div().text_xs().text_color(c(t.muted)).child(format!("{total} votes{}", if closed { " · Poll closed" } else { "" })));
+            body = body.child(card);
         }
         for e in &msg.embeds {
             body = body.child(render_embed(e, cx));
@@ -2355,6 +2776,21 @@ impl MainView {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
                     .when(!topic.is_empty(), |d| d.child(div().max_w(px(400.)).truncate().text_sm().text_color(c(t.muted)).child(topic)))
                     .child(div().flex_1())
+                    .when_some(self.guild.zip(self.channel), |d, (g, chn)| {
+                        let muted = self.client.store.read().channels.get(&chn).is_some_and(|ch| self.client.store.read().is_muted(ch));
+                        d.child(
+                            div()
+                                .id("mute-channel")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(if muted { c(t.danger) } else { c(t.muted) })
+                                .hover(|d| d.bg(c(t.hover)))
+                                .child(if muted { "🔕" } else { "🔔" })
+                                .on_click(cx.listener(move |this, _, _, _| this.toggle_mute(g, Some(chn)))),
+                        )
+                    })
                     .child(
                         div()
                             .id("pins")
@@ -2466,10 +2902,12 @@ impl MainView {
                                 })),
                         )
                     })
+                    .children(self.render_suggestions(cx))
+                    .children(self.notice.clone().map(|n| div().text_sm().text_color(c(t.danger)).pb_1().child(n)))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .gap_3()
                             .px_4()
                             .py_3()
@@ -2492,6 +2930,32 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
                             )
                             .child(div().flex_1().child(self.composer.clone()))
+                            .child(
+                                div()
+                                    .id("gif-btn")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(c(t.muted))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(t.muted))
+                                    .child("GIF")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_gifs(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("sticker-btn")
+                                    .cursor_pointer()
+                                    .text_lg()
+                                    .child("🗒")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gifs = None;
+                                        this.stickers_open = !this.stickers_open;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id("emoji-btn")
@@ -2525,6 +2989,8 @@ impl Render for MainView {
             .children(self.render_side_results(cx).or_else(|| self.render_members(cx)))
             .children(self.render_picker(cx))
             .children(self.render_emoji_picker(cx))
+            .children(self.render_gif_picker(cx))
+            .children(self.render_sticker_picker(cx))
             .children(self.render_viewer(cx))
             .children(self.render_raw(cx))
             .children(self.render_profile(cx))
@@ -2610,6 +3076,24 @@ fn channel_row(
                 .child(label),
         )
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn picker_shell(id: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let t = tokens(cx);
+    div()
+        .id(id)
+        .absolute()
+        .right(px(260.))
+        .bottom(px(90.))
+        .w(px(420.))
+        .h(px(440.))
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .bg(c(t.surface))
+        .border_1()
+        .border_color(c(t.border))
+        .shadow_lg()
 }
 
 fn url_encode(s: &str) -> String {

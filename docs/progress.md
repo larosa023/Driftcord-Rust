@@ -24,11 +24,11 @@ The single public release is cut when every box is checked.
 - [ ] Custom emoji as images inside sentences
 - [x] File uploads (button and drag-and-drop)
 - [x] Emoji picker (server + common emoji) for messages and reactions
-- [ ] Multi-line composer, GIF/sticker pickers, paste images, mentions autocomplete, slash commands
+- [x] Multi-line composer (Shift+Enter), GIF picker (Tenor), sticker picker and sticker display, paste images to upload, @mention and :emoji: autocomplete (Tab), slash commands with name:value options
 - [x] Permissions (hide unreadable channels; ShowHiddenChannels plugin), server nicknames, role colors
 - [x] Member list (live, with role groups and presence), profile cards with bio and Message button
 - [x] Threads under channels, forum post lists, pinned messages, message search, Friends page (online/all/pending/blocked, accept/ignore), desktop notifications for DMs and mentions
-- [ ] Polls, per-channel mute settings
+- [x] Polls (results and voting), mute servers and channels (dimmed, no notifications)
 - [x] Voice extras: noise suppression (RNNoise), push-to-talk, input sensitivity, per-user volume (VolumeBooster raises the cap)
 - [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails
 - [ ] Remaining UI-flag plugins wired; more Vencord ports

@@ -320,6 +320,80 @@ impl Rest {
         self.get(&format!("/guilds/{guild}/messages/search?content={q}")).await
     }
 
+    pub async fn send_sticker(&self, channel: Snowflake, sticker: Snowflake) -> Result<Message, RestError> {
+        self.post_json(&format!("/channels/{channel}/messages"), &json!({ "sticker_ids": [sticker], "nonce": nonce() })).await
+    }
+
+    /// Discord's built-in GIF search (Tenor). Empty query = trending.
+    pub async fn gifs(&self, query: &str) -> Result<Vec<Value>, RestError> {
+        if query.trim().is_empty() {
+            let v: Value = self.get("/gifs/trending?provider=tenor&locale=en-US&media_format=mp4").await?;
+            return Ok(v["gifs"].as_array().cloned().unwrap_or_default());
+        }
+        let q = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+        self.get(&format!("/gifs/search?q={q}&media_format=mp4&provider=tenor&locale=en-US")).await
+    }
+
+    pub async fn vote(&self, channel: Snowflake, message: Snowflake, answers: &[u32]) -> Result<(), RestError> {
+        self.send(Method::PUT, &format!("/channels/{channel}/polls/{message}/answers/@me"), |b| {
+            b.json(&json!({ "answer_ids": answers.iter().map(|a| a.to_string()).collect::<Vec<_>>() }))
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Mute or unmute a server (`channel` None) or a channel in it.
+    pub async fn set_muted(&self, guild: Snowflake, channel: Option<Snowflake>, muted: bool) -> Result<(), RestError> {
+        let body = match channel {
+            Some(c) => json!({ "channel_overrides": { c.to_string(): { "muted": muted } } }),
+            None => json!({ "muted": muted }),
+        };
+        self.send(Method::PATCH, &format!("/users/@me/guilds/{guild}/settings"), |b| b.json(&body)).await?;
+        Ok(())
+    }
+
+    /// Slash commands usable in a channel.
+    pub async fn command_index(&self, guild: Option<Snowflake>) -> Result<Vec<Value>, RestError> {
+        let path = match guild {
+            Some(g) => format!("/guilds/{g}/application-command-index"),
+            None => "/users/@me/application-command-index".to_string(),
+        };
+        let v: Value = self.get(&path).await?;
+        Ok(v["application_commands"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Run a slash command (`command` is an entry from [`Rest::command_index`]).
+    pub async fn run_command(
+        &self,
+        command: &Value,
+        options: Vec<Value>,
+        guild: Option<Snowflake>,
+        channel: Snowflake,
+        session_id: &str,
+    ) -> Result<(), RestError> {
+        let body = json!({
+            "type": 2,
+            "application_id": command["application_id"],
+            "guild_id": guild,
+            "channel_id": channel,
+            "session_id": session_id,
+            "nonce": nonce(),
+            "data": {
+                "version": command["version"],
+                "id": command["id"],
+                "name": command["name"],
+                "type": command["type"].as_u64().unwrap_or(1),
+                "options": options,
+                "application_command": command,
+                "attachments": [],
+            }
+        });
+        let payload = body.to_string();
+        self.send(Method::POST, "/interactions", |b| b.multipart(reqwest::multipart::Form::new().text("payload_json", payload.clone())))
+            .await?;
+        Ok(())
+    }
+
     /// Accept a friend request / send one (`PUT`), or remove/decline/unblock (`DELETE`).
     pub async fn set_relationship(&self, user: Snowflake, add: bool) -> Result<(), RestError> {
         let path = format!("/users/@me/relationships/{user}");

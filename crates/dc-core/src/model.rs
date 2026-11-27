@@ -120,6 +120,103 @@ impl Emoji {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Sticker {
+    pub id: Snowflake,
+    #[serde(default)]
+    pub name: String,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF
+    #[serde(default)]
+    pub format_type: u8,
+}
+
+impl Sticker {
+    pub fn url(&self, size: u32) -> Option<String> {
+        match self.format_type {
+            4 => Some(format!("https://media.discordapp.net/stickers/{}.gif?size={size}", self.id)),
+            3 => None,
+            _ => Some(format!("https://media.discordapp.net/stickers/{}.png?size={size}", self.id)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PollMedia {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub emoji: Option<Emoji>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PollAnswer {
+    pub answer_id: u32,
+    #[serde(default)]
+    pub poll_media: PollMedia,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PollCount {
+    pub id: u32,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me_voted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PollResults {
+    #[serde(default)]
+    pub is_finalized: bool,
+    #[serde(default)]
+    pub answer_counts: Vec<PollCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Poll {
+    #[serde(default)]
+    pub question: PollMedia,
+    #[serde(default)]
+    pub answers: Vec<PollAnswer>,
+    #[serde(default)]
+    pub expiry: Option<String>,
+    #[serde(default)]
+    pub allow_multiselect: bool,
+    #[serde(default)]
+    pub results: Option<PollResults>,
+}
+
+impl Poll {
+    pub fn count(&self, answer: u32) -> (u32, bool) {
+        self.results
+            .as_ref()
+            .and_then(|r| r.answer_counts.iter().find(|c| c.id == answer))
+            .map(|c| (c.count, c.me_voted))
+            .unwrap_or((0, false))
+    }
+
+    /// Apply a vote add/remove event.
+    pub fn apply_vote(&mut self, answer: u32, add: bool, mine: bool) {
+        let r = self.results.get_or_insert_with(PollResults::default);
+        let i = match r.answer_counts.iter().position(|c| c.id == answer) {
+            Some(i) => i,
+            None => {
+                r.answer_counts.push(PollCount { id: answer, count: 0, me_voted: false });
+                r.answer_counts.len() - 1
+            }
+        };
+        let c = &mut r.answer_counts[i];
+        if add {
+            c.count += 1;
+        } else {
+            c.count = c.count.saturating_sub(1);
+        }
+        if mine {
+            c.me_voted = add;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Guild {
     pub id: Snowflake,
     #[serde(default)]
@@ -132,6 +229,8 @@ pub struct Guild {
     pub roles: Vec<Role>,
     #[serde(default)]
     pub emojis: Vec<Emoji>,
+    #[serde(default)]
+    pub stickers: Vec<Sticker>,
     #[serde(default)]
     pub channels: Vec<Channel>,
     #[serde(default)]
@@ -410,6 +509,10 @@ pub struct Message {
     pub nonce: Option<serde_json::Value>,
     #[serde(default)]
     pub member: Option<PartialMember>,
+    #[serde(default)]
+    pub sticker_items: Vec<Sticker>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

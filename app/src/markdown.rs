@@ -17,7 +17,12 @@ pub struct Inline {
     /// Formatting runs (only non-zero formats are recorded).
     pub spans: Vec<(Range<usize>, u16)>,
     pub links: Vec<(Range<usize>, String)>,
+    /// Custom emoji drawn as images: (range of a placeholder char, id, animated).
+    pub emojis: Vec<(Range<usize>, u64, bool)>,
 }
+
+/// Stands in for an inline emoji image in `Inline::text`.
+pub const EMOJI_PLACEHOLDER: char = '\u{FFFC}';
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -108,6 +113,17 @@ fn parse_into(s: &str, fmt: u16, b: &mut Builder, resolve: Resolver) {
         // Mentions, channels, emoji, timestamps
         if rest.starts_with('<') {
             if let Some(end) = rest.find('>') {
+                let parts: Vec<&str> = rest[1..end].split(':').collect();
+                if parts.len() == 3 && (parts[0].is_empty() || parts[0] == "a") {
+                    if let Ok(id) = parts[2].parse::<u64>() {
+                        flush(&mut plain, b);
+                        let start = b.out.text.len();
+                        b.out.text.push(EMOJI_PLACEHOLDER);
+                        b.out.emojis.push((start..b.out.text.len(), id, parts[0] == "a"));
+                        i += end + 1;
+                        continue;
+                    }
+                }
                 if let Some((text, mention)) = resolve(&rest[1..end]) {
                     flush(&mut plain, b);
                     b.push(&text, if mention { fmt | MENTION } else { fmt });
@@ -286,6 +302,13 @@ mod tests {
         assert!(matches!(&b[3], Block::Code { lang, code } if lang == "rs" && code == "fn x() {}"));
         assert!(matches!(&b[4], Block::Subtext(i) if i.text == "small"));
         assert!(matches!(&b[5], Block::ListItem(i) if i.text == "item"));
+    }
+
+    #[test]
+    fn custom_emoji_placeholders() {
+        let i = inline("hi <:wave:42> there", &none);
+        assert_eq!(i.text, format!("hi {EMOJI_PLACEHOLDER} there"));
+        assert_eq!(i.emojis[0].1, 42);
     }
 
     #[test]

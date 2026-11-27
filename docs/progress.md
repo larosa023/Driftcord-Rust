@@ -21,7 +21,7 @@ The single public release is cut when every box is checked.
 - [x] Captcha window (WebView2 + hCaptcha) for password login
 - [x] Markdown: bold, italic, underline, strikethrough, spoilers, inline code, code blocks, quotes, headings, subtext, lists, links and masked links, mentions
 - [x] Spoiler click-to-reveal, big custom emoji for emoji-only messages
-- [ ] Custom emoji as images inside sentences
+- [x] Custom emoji as images inside sentences
 - [x] File uploads (button and drag-and-drop)
 - [x] Emoji picker (server + common emoji) for messages and reactions
 - [x] Multi-line composer (Shift+Enter), GIF picker (Tenor), sticker picker and sticker display, paste images to upload, @mention and :emoji: autocomplete (Tab), slash commands with name:value options
@@ -33,6 +33,6 @@ The single public release is cut when every box is checked.
 - [x] Camera in calls with a call grid showing everyone's video; Go Live audio leaves out Driftcord's own sound (Windows process loopback)
 - [ ] Remaining UI-flag plugins wired; more Vencord ports
 - [x] Tray icon, close-to-tray, open on startup (minimized), single instance
-- [ ] Remember window size/position, global keybinds
+- [x] Remember window size/position, global mute/deafen shortcuts
 - [ ] Installer + Hangar integration
 - [ ] Real-account test pass by Anthony (login, chat, calls, streaming)

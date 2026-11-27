@@ -11,6 +11,61 @@ pub enum TrayAction {
     Quit,
 }
 
+/// System-wide shortcuts that work even when Driftcord isn't focused.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Ctrl+Shift+M
+    ToggleMute,
+    /// Ctrl+Shift+D
+    ToggleDeafen,
+}
+
+pub struct Hotkeys {
+    #[cfg(windows)]
+    _manager: global_hotkey::GlobalHotKeyManager,
+    #[cfg(windows)]
+    ids: Vec<(u32, Hotkey)>,
+}
+
+impl Hotkeys {
+    #[cfg(windows)]
+    pub fn new() -> Option<Self> {
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+        let manager = global_hotkey::GlobalHotKeyManager::new().ok()?;
+        let mut ids = Vec::new();
+        for (code, action) in [(Code::KeyM, Hotkey::ToggleMute), (Code::KeyD, Hotkey::ToggleDeafen)] {
+            let hk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), code);
+            if manager.register(hk).is_ok() {
+                ids.push((hk.id(), action));
+            }
+        }
+        Some(Self { _manager: manager, ids })
+    }
+
+    #[cfg(not(windows))]
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    pub fn poll(&self) -> Vec<Hotkey> {
+        #[cfg(windows)]
+        {
+            let mut out = Vec::new();
+            while let Ok(ev) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
+                if ev.state == global_hotkey::HotKeyState::Pressed {
+                    if let Some((_, a)) = self.ids.iter().find(|(id, _)| *id == ev.id) {
+                        out.push(*a);
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(windows))]
+        Vec::new()
+    }
+}
+
 /// A simple round tray icon in the Drift accent color.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn icon_rgba(size: u32) -> Vec<u8> {

@@ -39,3 +39,4 @@ tray-icon = "0.27"
 winreg = "0.56"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 wry = "0.58"
+global-hotkey = "0.10"

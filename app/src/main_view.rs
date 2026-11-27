@@ -1678,6 +1678,19 @@ impl MainView {
         cx.notify();
     }
 
+    pub fn hotkey(&mut self, key: crate::desktop::Hotkey, cx: &mut Context<Self>) {
+        match key {
+            crate::desktop::Hotkey::ToggleMute => {
+                let m = !self.self_mute;
+                self.set_mute(m, cx);
+            }
+            crate::desktop::Hotkey::ToggleDeafen => {
+                let d = !self.self_deaf;
+                self.set_deaf(d, cx);
+            }
+        }
+    }
+
     fn toggle_camera(&mut self, cx: &mut Context<Self>) {
         let index = crate::config::Settings::load().camera;
         let me = self.client.store.read().me.as_ref().map(|u| u.id.0);
@@ -3318,6 +3331,22 @@ fn highlight(fmt: u16, t: &dc_themes::Tokens) -> gpui::HighlightStyle {
 
 fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, revealed: bool, cx: &App) -> AnyElement {
     let t = tokens(cx);
+    if !inline.emojis.is_empty() {
+        // Split around emoji: text pieces flow with emoji images between them.
+        let mut row = div().flex().flex_wrap().items_center();
+        let mut pos = 0;
+        for (k, (range, eid, anim)) in inline.emojis.iter().enumerate() {
+            if range.start > pos {
+                row = row.child(render_piece(inline, pos..range.start, (id.0, id.1.wrapping_mul(97).wrapping_add(k as u64)), revealed, cx));
+            }
+            row = row.child(img(crate::emoji::custom_url(*eid, *anim, 48)).size(px(22.)).mx(px(1.)));
+            pos = range.end;
+        }
+        if pos < inline.text.len() {
+            row = row.child(render_piece(inline, pos..inline.text.len(), (id.0, id.1.wrapping_mul(97).wrapping_add(999)), revealed, cx));
+        }
+        return row.into_any_element();
+    }
     let styled = gpui::StyledText::new(inline.text.clone()).with_highlights(inline.spans.iter().map(|(r, f)| {
         let mut h = highlight(*f, &t);
         // Hidden spoilers: text the same color as its background until clicked.
@@ -3333,6 +3362,22 @@ fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, reve
     gpui::InteractiveText::new(id, styled)
         .on_click(inline.links.iter().map(|(r, _)| r.clone()).collect(), move |ix, _, cx| cx.open_url(&urls[ix]))
         .into_any_element()
+}
+
+/// A slice of an inline run (used between emoji images).
+fn render_piece(inline: &crate::markdown::Inline, r: std::ops::Range<usize>, id: (&'static str, u64), revealed: bool, cx: &App) -> AnyElement {
+    let clip = |x: &std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
+        let a = x.start.max(r.start);
+        let b = x.end.min(r.end);
+        (a < b).then(|| a - r.start..b - r.start)
+    };
+    let piece = crate::markdown::Inline {
+        text: inline.text[r.clone()].to_string(),
+        spans: inline.spans.iter().filter_map(|(x, f)| clip(x).map(|c| (c, *f))).collect(),
+        links: inline.links.iter().filter_map(|(x, u)| clip(x).map(|c| (c, u.clone()))).collect(),
+        emojis: vec![],
+    };
+    render_inline(id, &piece, revealed, cx)
 }
 
 /// Message body: paragraphs, quotes, headings, lists and code blocks.

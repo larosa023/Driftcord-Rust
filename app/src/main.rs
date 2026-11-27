@@ -38,6 +38,7 @@ struct Root {
     plugins: Arc<dc_plugins::Registry>,
     _sub: Option<gpui::Subscription>,
     _tray_task: Option<gpui::Task<()>>,
+    _hotkey_task: Option<gpui::Task<()>>,
 }
 
 impl Root {
@@ -52,7 +53,7 @@ impl Root {
             }
             s.save();
         });
-        let mut this = Self { _bounds_sub: Some(bounds_sub), screen: Screen::Starting, plugins, _sub: None, _tray_task: None };
+        let mut this = Self { _bounds_sub: Some(bounds_sub), screen: Screen::Starting, plugins, _sub: None, _tray_task: None, _hotkey_task: None };
 
         // Tray icon + close-to-tray (Windows).
         if let Some(tray) = desktop::Tray::new() {
@@ -74,6 +75,22 @@ impl Root {
                         let _ = cx.update(|_, cx| cx.quit());
                     }
                     None => {}
+                }
+            }));
+        }
+        // Global mute/deafen shortcuts.
+        if let Some(keys) = desktop::Hotkeys::new() {
+            this._hotkey_task = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                for key in keys.poll() {
+                    let ok = this.update(cx, |root, cx| {
+                        if let Screen::Main(view) = &root.screen {
+                            view.update(cx, |v, cx| v.hotkey(key, cx));
+                        }
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
                 }
             }));
         }

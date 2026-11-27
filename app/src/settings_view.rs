@@ -309,6 +309,7 @@ impl SettingsView {
             .child(ui::label("CAMERA", cx))
             .child(camera_list)
             .child(div().text_sm().text_color(c(t.muted)).child("Device changes apply the next time you join a call."))
+            .child(div().text_sm().text_color(c(t.muted)).child("Shortcuts that work anywhere in Windows: Ctrl+Shift+M mute, Ctrl+Shift+D deafen."))
     }
 
     fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {

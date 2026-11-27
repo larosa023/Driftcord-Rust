@@ -19,8 +19,10 @@ The single public release is cut when every box is checked.
 
 ## To do
 - [ ] Captcha popup (WebView2) for password login
-- [ ] Markdown: bold/italic/underline/strike/spoilers/inline code/quotes/links, custom & unicode emoji images
-- [ ] Multi-line composer, emoji/GIF/sticker pickers, uploads (drag-drop, paste), mentions autocomplete, slash commands
+- [x] Markdown: bold, italic, underline, strikethrough, spoilers, inline code, code blocks, quotes, headings, subtext, lists, links and masked links, mentions
+- [ ] Custom emoji shown as images inline; spoiler click-to-reveal
+- [x] File uploads (button and drag-and-drop)
+- [ ] Multi-line composer, emoji/GIF/sticker pickers, paste images, mentions autocomplete, slash commands
 - [ ] Permissions (hide unreadable channels; ShowHiddenChannels plugin), member list, profiles, roles colors
 - [ ] Threads & forums views, pins, search UI, polls, friends page, notifications, mute settings
 - [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting

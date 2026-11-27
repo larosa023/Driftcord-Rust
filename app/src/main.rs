@@ -7,6 +7,7 @@ mod http;
 mod input;
 mod login;
 mod main_view;
+mod markdown;
 mod runtime;
 mod settings_view;
 mod theme;

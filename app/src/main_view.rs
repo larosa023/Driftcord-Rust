@@ -359,6 +359,38 @@ impl MainView {
         cx.notify();
     }
 
+    fn upload(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let caption = self.composer.read(cx).text();
+        self.composer.update(cx, |c, cx| c.clear(cx));
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let mut files = Vec::new();
+            for p in paths.into_iter().take(10) {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                match tokio::fs::read(&p).await {
+                    Ok(data) => files.push((name, data)),
+                    Err(e) => tracing::warn!("can't read {}: {e}", p.display()),
+                }
+            }
+            if !files.is_empty() {
+                if let Err(e) = rest.send_files(ch, &caption, files).await {
+                    tracing::warn!("upload failed: {e}");
+                }
+            }
+        });
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| this.upload(paths, cx));
+            }
+        })
+        .detach();
+    }
+
     fn start_edit(&mut self, msg: &Message, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = Some(msg.id);
         let content = msg.content.clone();
@@ -1119,17 +1151,19 @@ impl MainView {
     fn render_message(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let Some(ch) = self.channel else { return div().into_any_element() };
-        let (msg, grouped, content, reply_preview) = {
+        let (msg, grouped, blocks, reply_preview) = {
             let s = self.client.store.read();
             let Some(list) = s.messages.get(&ch) else { return div().into_any_element() };
             let Some(m) = list.get(ix) else { return div().into_any_element() };
             let grouped = format::continues(ix.checked_sub(1).and_then(|i| list.get(i)), m);
-            let content = format::resolve(&m.content, &s, m.guild_id.or_else(|| s.channels.get(&ch).and_then(|c| c.guild_id)));
+            let guild = m.guild_id.or_else(|| s.channels.get(&ch).and_then(|c| c.guild_id));
+            let resolver = |tok: &str| format::render_token(tok, &s, guild).map(|t| (t, tok.starts_with('@') || tok.starts_with('#')));
+            let blocks = crate::markdown::parse(&m.content, &resolver);
             let reply = m.referenced_message.as_ref().map(|r| {
                 let short: String = r.content.chars().take(80).collect();
                 format!("↪ {} {}", r.author.display_name(), format::resolve(&short, &s, None))
             });
-            (m.clone(), grouped, content, reply)
+            (m.clone(), grouped, blocks, reply)
         };
         let deco = self.plugins.decorate(&msg);
         if deco.hidden {
@@ -1154,8 +1188,8 @@ impl MainView {
                     .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(msg.id))),
             );
         }
-        if !content.is_empty() {
-            body = body.child(render_content(&content, deco.deleted, msg.edited_timestamp.is_some(), cx));
+        if !blocks.is_empty() {
+            body = body.child(render_blocks(msg.id, &blocks, deco.deleted, msg.edited_timestamp.is_some(), cx));
         }
         if !deco.edit_history.is_empty() {
             body = body.child(
@@ -1304,12 +1338,14 @@ impl MainView {
         let banner = |text: &str, color| div().px_4().py_1().text_sm().bg(color).text_color(gpui::white()).child(text.to_string());
 
         div()
+            .id("chat")
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .bg(c(t.chat))
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| this.upload(paths.paths().to_vec(), cx)))
             .child(
                 div()
                     .h(px(48.))
@@ -1402,7 +1438,33 @@ impl MainView {
                                 })),
                         )
                     })
-                    .child(div().px_4().py_3().rounded_lg().bg(c(t.input)).child(self.composer.clone())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(c(t.input))
+                            .child(
+                                div()
+                                    .id("attach")
+                                    .size(px(24.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(c(t.muted))
+                                    .text_color(c(t.input))
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                            )
+                            .child(div().flex_1().child(self.composer.clone())),
+                    ),
             )
             .into_any_element()
     }
@@ -1536,38 +1598,83 @@ fn live_badge(cx: &App) -> impl IntoElement {
     div().px_1().rounded_sm().bg(c(t.danger)).text_xs().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("LIVE")
 }
 
-/// Content with code blocks shown in a monospace box.
-fn render_content(content: &str, deleted: bool, edited: bool, cx: &App) -> AnyElement {
+fn highlight(fmt: u16, t: &dc_themes::Tokens) -> gpui::HighlightStyle {
+    use crate::markdown::*;
+    let mut h = gpui::HighlightStyle::default();
+    if fmt & BOLD != 0 {
+        h.font_weight = Some(FontWeight::BOLD);
+    }
+    if fmt & ITALIC != 0 {
+        h.font_style = Some(gpui::FontStyle::Italic);
+    }
+    if fmt & (UNDERLINE | LINK) != 0 {
+        h.underline = Some(gpui::UnderlineStyle { thickness: px(1.), color: None, wavy: false });
+    }
+    if fmt & STRIKE != 0 {
+        h.strikethrough = Some(gpui::StrikethroughStyle { thickness: px(1.), color: None });
+    }
+    if fmt & CODE != 0 {
+        h.background_color = Some(c(t.rail).into());
+    }
+    if fmt & SPOILER != 0 {
+        h.background_color = Some(c(t.surface).into());
+    }
+    if fmt & MENTION != 0 {
+        h.color = Some(c(t.link).into());
+        h.background_color = Some(ca(t.accent, 0.18));
+    }
+    if fmt & LINK != 0 {
+        h.color = Some(c(t.link).into());
+    }
+    h
+}
+
+fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let styled = gpui::StyledText::new(inline.text.clone())
+        .with_highlights(inline.spans.iter().map(|(r, f)| (r.clone(), highlight(*f, &t))));
+    if inline.links.is_empty() {
+        return div().child(styled).into_any_element();
+    }
+    let urls: Vec<String> = inline.links.iter().map(|(_, u)| u.clone()).collect();
+    gpui::InteractiveText::new(id, styled)
+        .on_click(inline.links.iter().map(|(r, _)| r.clone()).collect(), move |ix, _, cx| cx.open_url(&urls[ix]))
+        .into_any_element()
+}
+
+/// Message body: paragraphs, quotes, headings, lists and code blocks.
+fn render_blocks(msg: Snowflake, blocks: &[crate::markdown::Block], deleted: bool, edited: bool, cx: &App) -> AnyElement {
+    use crate::markdown::Block;
     let t = tokens(cx);
     let mut parts = div().flex().flex_col().gap_1().text_color(if deleted { c(t.danger) } else { c(t.text) });
-    let mut in_code = false;
-    for (i, chunk) in content.split("```").enumerate() {
-        if i > 0 {
-            in_code = !in_code;
-        }
-        if chunk.is_empty() {
-            continue;
-        }
-        if in_code {
-            // Drop the language tag line.
-            let code = match chunk.split_once('\n') {
-                Some((first, rest)) if !first.contains(' ') && !first.is_empty() => rest,
-                _ => chunk,
-            };
-            parts = parts.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(c(t.rail))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .font_family("Consolas")
-                    .text_sm()
-                    .child(code.trim_end().to_string()),
-            );
-        } else {
-            parts = parts.child(div().child(chunk.trim_matches('\n').to_string()));
-        }
+    for (i, b) in blocks.iter().enumerate() {
+        let id = ("md", msg.0.wrapping_mul(64).wrapping_add(i as u64));
+        parts = parts.child(match b {
+            Block::Paragraph(inl) => render_inline(id, inl, cx),
+            Block::Quote(inl) => div().flex().gap_2().child(div().w(px(4.)).rounded_sm().bg(c(t.border))).child(render_inline(id, inl, cx)).into_any_element(),
+            Block::Heading(level, inl) => {
+                let d = div().font_weight(FontWeight::BOLD).text_color(c(t.header));
+                match level {
+                    1 => d.text_2xl(),
+                    2 => d.text_xl(),
+                    _ => d.text_lg(),
+                }
+                .child(render_inline(id, inl, cx))
+                .into_any_element()
+            }
+            Block::Subtext(inl) => div().text_xs().text_color(c(t.muted)).child(render_inline(id, inl, cx)).into_any_element(),
+            Block::ListItem(inl) => div().flex().gap_2().child("•").child(render_inline(id, inl, cx)).into_any_element(),
+            Block::Code { code, .. } => div()
+                .p_2()
+                .rounded_md()
+                .bg(c(t.rail))
+                .border_1()
+                .border_color(c(t.border))
+                .font_family("Consolas")
+                .text_sm()
+                .child(code.clone())
+                .into_any_element(),
+        });
     }
     if edited {
         parts = parts.child(div().text_xs().text_color(c(t.muted)).child("(edited)"));

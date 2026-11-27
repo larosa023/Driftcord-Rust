@@ -31,7 +31,7 @@ fn id(s: &str) -> Option<Snowflake> {
     s.parse().ok().map(Snowflake)
 }
 
-fn render_token(tok: &str, state: &State, guild: Option<Snowflake>) -> Option<String> {
+pub fn render_token(tok: &str, state: &State, guild: Option<Snowflake>) -> Option<String> {
     if let Some(r) = tok.strip_prefix("@&") {
         let rid = id(r)?;
         let name = guild

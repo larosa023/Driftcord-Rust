@@ -20,8 +20,6 @@ use tokio_tungstenite::tungstenite::Message as Ws;
 
 /// Opus silence frame, sent a few times when we stop talking.
 const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
-/// Mic level that counts as speaking (~ -40 dBFS).
-const VAD_THRESHOLD: f32 = 0.01;
 const VAD_HANGOVER: Duration = Duration::from_millis(300);
 
 /// What a connection carries besides voice.
@@ -63,6 +61,7 @@ struct State {
 pub struct VoiceHandle {
     tx: mpsc::UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
     me: u64,
 }
 
@@ -79,6 +78,17 @@ impl VoiceHandle {
     }
     pub fn disconnect(&self) {
         let _ = self.tx.send(Cmd::Disconnect);
+    }
+    pub fn set_noise_suppression(&self, on: bool) {
+        self.shared.noise_suppression.store(on, Ordering::Relaxed);
+    }
+    /// Push-to-talk key (Windows virtual-key code), or None for voice activity.
+    pub fn set_push_to_talk(&self, key: Option<u32>) {
+        self.shared.ptt_key.store(key.unwrap_or(0), Ordering::Relaxed);
+    }
+    /// Voice-activity sensitivity as an RMS level (0.001–0.1).
+    pub fn set_sensitivity(&self, rms: f32) {
+        self.shared.vad_threshold.store(rms.clamp(0.0005, 0.2).to_bits(), Ordering::Relaxed);
     }
     pub fn status(&self) -> Status {
         self.state.lock().status.clone()
@@ -112,14 +122,16 @@ pub fn connect(server: VoiceServer, channel_id: u64, devices: Devices, muted: bo
     }));
     let me = server.user_id.parse().unwrap_or(0);
     let st = state.clone();
+    let shared = Shared::new();
+    let sh = shared.clone();
     tokio::spawn(async move {
-        let reason = match run(server, channel_id, devices, muted, deafened, media, rx, st.clone()).await {
+        let reason = match run(server, channel_id, devices, muted, deafened, media, rx, st.clone(), sh).await {
             Ok(()) => "Disconnected".to_string(),
             Err(e) => e,
         };
         st.lock().status = Status::Disconnected(reason);
     });
-    VoiceHandle { tx, state, me }
+    VoiceHandle { tx, state, shared, me }
 }
 
 async fn run(
@@ -131,6 +143,7 @@ async fn run(
     media: Media,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     state: Arc<Mutex<State>>,
+    shared: Arc<Shared>,
 ) -> Result<(), String> {
     let video_enabled = !matches!(media, Media::Call);
     let audio_mode = match &media {
@@ -172,8 +185,8 @@ async fn run(
     let (ws, _) = tokio_tungstenite::connect_async(server.url()).await.map_err(|e| format!("voice connect: {e}"))?;
     let (mut sink, mut stream) = ws.split();
 
-    let shared = Shared::new();
     shared.muted.store(muted, Ordering::Relaxed);
+    let mut denoiser = audio::Denoiser::default();
     shared.deafened.store(deafened, Ordering::Relaxed);
     let mut _audio: Option<AudioIo> = None;
 
@@ -325,12 +338,26 @@ async fn run(
                 send_json!(gateway::heartbeat(nonce, seq_ack));
             }
             _ = tick.tick(), if crypto.is_some() => {
-                let Some(frame) = shared.take_frame() else { continue };
+                let Some(mut frame) = shared.take_frame() else { continue };
                 let muted = shared.muted.load(Ordering::Relaxed) || shared.deafened.load(Ordering::Relaxed);
-                if !muted && audio::rms(&frame) > VAD_THRESHOLD {
-                    last_voice = Instant::now();
+                // Noise suppression is for the mic only, never for Go Live system audio.
+                if matches!(media, Media::Call) && shared.noise_suppression.load(Ordering::Relaxed) {
+                    denoiser.process(&mut frame);
                 }
-                let talking = !muted && last_voice.elapsed() < VAD_HANGOVER;
+                let ptt = shared.ptt_key.load(Ordering::Relaxed);
+                let threshold = f32::from_bits(shared.vad_threshold.load(Ordering::Relaxed));
+                let talking = if !matches!(media, Media::Call) {
+                    // Go Live audio: send whenever there's sound.
+                    if audio::rms(&frame) > 0.0005 { last_voice = Instant::now(); }
+                    last_voice.elapsed() < VAD_HANGOVER
+                } else if ptt != 0 {
+                    !muted && audio::key_down(ptt)
+                } else {
+                    if !muted && audio::rms(&frame) > threshold {
+                        last_voice = Instant::now();
+                    }
+                    !muted && last_voice.elapsed() < VAD_HANGOVER
+                };
                 if talking != speaking {
                     speaking = talking;
                     state.lock().me_speaking = talking;

@@ -31,6 +31,15 @@ pub struct Settings {
     pub close_to_tray: bool,
     #[serde(default)]
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub noise_suppression: bool,
+    /// Push-to-talk key (Windows virtual-key code); None = voice activity.
+    #[serde(default)]
+    pub ptt_key: Option<u32>,
+    #[serde(default = "default_sensitivity")]
+    pub sensitivity: f32,
+    #[serde(default)]
+    pub user_volumes: std::collections::HashMap<String, u32>,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
@@ -42,6 +51,9 @@ fn default_theme() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_sensitivity() -> f32 {
+    0.01
 }
 fn default_scale() -> f32 {
     1.0

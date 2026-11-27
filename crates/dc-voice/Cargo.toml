@@ -20,6 +20,8 @@ davey = "0.2"
 opus = "0.3"
 cpal = "0.16"
 openh264 = "0.9"
+nnnoiseless = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }

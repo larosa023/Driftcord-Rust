@@ -447,6 +447,19 @@ impl MainView {
         cx.notify();
     }
 
+    fn change_volume(&mut self, user: Snowflake, delta: i32, cx: &mut Context<Self>) {
+        let mut settings = crate::config::Settings::load();
+        let max = self.plugins.max_user_volume() as i32;
+        let cur = settings.user_volumes.get(&user.to_string()).copied().unwrap_or(100) as i32;
+        let new = (cur + delta).clamp(0, max) as u32;
+        settings.user_volumes.insert(user.to_string(), new);
+        settings.save();
+        if let Some(h) = self.voice.as_ref().and_then(|v| v.handle.as_ref()) {
+            h.set_user_volume(user.0, new);
+        }
+        cx.notify();
+    }
+
     fn message_user(&mut self, user: Snowflake, cx: &mut Context<Self>) {
         self.profile = None;
         let rest = self.client.rest.clone();
@@ -1001,7 +1014,9 @@ impl MainView {
         let pronouns = data.as_ref().and_then(|d| d["user_profile"]["pronouns"].as_str().map(String::from)).unwrap_or_default();
         let is_me = s.me.as_ref().map(|m| m.id) == Some(uid);
         let status = s.presence.get(&uid).copied().unwrap_or_default();
+        let in_call = self.voice.as_ref().is_some_and(|v| s.voice.get(&uid).and_then(|vs| vs.channel_id) == Some(v.channel));
         drop(s);
+        let volume = crate::config::Settings::load().user_volumes.get(&uid.to_string()).copied().unwrap_or(100);
         Some(
             div()
                 .id("profile-backdrop")
@@ -1049,6 +1064,22 @@ impl MainView {
                                         .child(div().text_sm().text_color(c(t.text)).child(bio))
                                 })
                                 .when(data.is_none(), |d| d.child(div().text_xs().text_color(c(t.muted)).child("Loading profile…")))
+                                .when(in_call && !is_me, |d| {
+                                    let step = |delta: i32| {
+                                        cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.change_volume(uid, delta, cx))
+                                    };
+                                    d.child(
+                                        div()
+                                            .mt_2()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_sm()
+                                            .child(div().flex_1().text_color(c(t.text)).child(format!("User volume: {volume}%")))
+                                            .child(ui::link_button("vol-down", "−", cx).text_lg().on_click(step(-10)))
+                                            .child(ui::link_button("vol-up", "+", cx).text_lg().on_click(step(10))),
+                                    )
+                                })
                                 .when(!is_me, |d| {
                                     d.child(ui::button("dm-user", "Message", cx).mt_3().on_click(cx.listener(move |this, _, _, cx| this.message_user(uid, cx))))
                                 }),
@@ -1079,6 +1110,9 @@ impl MainView {
         self._subs.push(cx.subscribe(&view, |this, _, ev: &crate::settings_view::Event, cx| match ev {
             crate::settings_view::Event::Close => {
                 this.settings = None;
+                if let Some(h) = this.voice.as_ref().and_then(|v| v.handle.as_ref()) {
+                    apply_voice_settings(h, &crate::config::Settings::load());
+                }
                 cx.notify();
             }
             crate::settings_view::Event::LogOut => {
@@ -1194,9 +1228,11 @@ impl MainView {
             old.disconnect();
         }
         let settings = crate::config::Settings::load();
-        let devices = dc_voice::audio::Devices { input: settings.input_device, output: settings.output_device };
+        let devices = dc_voice::audio::Devices { input: settings.input_device.clone(), output: settings.output_device.clone() };
         let _g = runtime::handle().enter();
-        v.handle = Some(dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf, dc_voice::Media::Call));
+        let h = dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf, dc_voice::Media::Call);
+        apply_voice_settings(&h, &settings);
+        v.handle = Some(h);
         cx.notify();
     }
 
@@ -2392,6 +2428,17 @@ fn channel_row(
                 .child(label),
         )
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn apply_voice_settings(h: &dc_voice::VoiceHandle, s: &crate::config::Settings) {
+    h.set_noise_suppression(s.noise_suppression);
+    h.set_push_to_talk(s.ptt_key);
+    h.set_sensitivity(s.sensitivity);
+    for (user, pct) in &s.user_volumes {
+        if let Ok(u) = user.parse() {
+            h.set_user_volume(u, *pct);
+        }
+    }
 }
 
 fn status_dot(status: dc_core::Status, cx: &App) -> impl IntoElement {

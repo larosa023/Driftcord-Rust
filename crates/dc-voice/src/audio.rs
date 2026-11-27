@@ -121,7 +121,59 @@ pub struct Shared {
     pub mixer: Mutex<Mixer>,
     pub deafened: AtomicBool,
     pub muted: AtomicBool,
+    pub noise_suppression: AtomicBool,
+    /// Windows virtual-key code for push-to-talk; 0 = voice activity.
+    pub ptt_key: std::sync::atomic::AtomicU32,
+    /// Voice-activity threshold (RMS, f32 bits).
+    pub vad_threshold: std::sync::atomic::AtomicU32,
     stop: AtomicBool,
+}
+
+/// RNNoise-based noise suppression on 48 kHz stereo frames.
+pub struct Denoiser {
+    st: Box<nnnoiseless::DenoiseState<'static>>,
+    mono: Vec<f32>,
+    out: Vec<f32>,
+}
+
+impl Default for Denoiser {
+    fn default() -> Self {
+        Self { st: nnnoiseless::DenoiseState::new(), mono: Vec::new(), out: vec![0.0; nnnoiseless::FRAME_SIZE] }
+    }
+}
+
+impl Denoiser {
+    /// Denoise in place. `frame` is interleaved stereo; output is the cleaned mono on both channels.
+    pub fn process(&mut self, frame: &mut [f32]) {
+        let n = nnnoiseless::FRAME_SIZE;
+        self.mono.clear();
+        self.mono.extend(frame.chunks_exact(CHANNELS).map(|f| (f[0] + f[1]) * 0.5 * 32767.0));
+        if self.mono.len() % n != 0 {
+            return;
+        }
+        for (k, chunk) in self.mono.chunks(n).enumerate() {
+            self.st.process_frame(&mut self.out, chunk);
+            for (i, v) in self.out.iter().enumerate() {
+                let s = (v / 32767.0).clamp(-1.0, 1.0);
+                let j = (k * n + i) * CHANNELS;
+                frame[j] = s;
+                frame[j + 1] = s;
+            }
+        }
+    }
+}
+
+/// Is this Windows virtual key held down right now?
+pub fn key_down(vk: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        false
+    }
 }
 
 impl Shared {
@@ -131,6 +183,9 @@ impl Shared {
             mixer: Mutex::new(Mixer::default()),
             deafened: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(true),
+            ptt_key: std::sync::atomic::AtomicU32::new(0),
+            vad_threshold: std::sync::atomic::AtomicU32::new(0.01f32.to_bits()),
             stop: AtomicBool::new(false),
         })
     }
@@ -349,6 +404,22 @@ mod tests {
         let frames = out.len() / 2;
         assert!((47_990..=48_010).contains(&frames), "{frames}");
         assert!(out.iter().skip(4).all(|s| (s - 0.1).abs() < 1e-5));
+    }
+
+    #[test]
+    fn denoiser_keeps_frame_size_and_quiets_noise() {
+        let mut d = Denoiser::default();
+        let mut level = 1.0;
+        for n in 0..50u32 {
+            // Pseudo-random hiss
+            let mut frame: Vec<f32> = (0..FRAME * CHANNELS)
+                .map(|i| (((i as u32).wrapping_mul(2654435761).wrapping_add(n * 97)) % 1000) as f32 / 1000.0 * 0.1 - 0.05)
+                .collect();
+            d.process(&mut frame);
+            assert_eq!(frame.len(), FRAME * CHANNELS);
+            level = rms(&frame);
+        }
+        assert!(level < 0.02, "noise left: {level}");
     }
 
     #[test]

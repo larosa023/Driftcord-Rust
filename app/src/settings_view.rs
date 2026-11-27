@@ -222,6 +222,59 @@ impl SettingsView {
                     }))
             }))
         };
+        let ns = self.settings.noise_suppression;
+        let ptt = self.settings.ptt_key;
+        let sens = self.settings.sensitivity;
+        let chip = |id: SharedString, label: &'static str, sel: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if sel { c(t.accent) } else { c(t.surface) })
+                .text_color(if sel { c(t.on_accent) } else { c(t.text) })
+                .child(label)
+        };
+        let keys: [(Option<u32>, &'static str); 7] =
+            [(None, "Voice activity"), (Some(0xC0), "` key"), (Some(0x14), "Caps Lock"), (Some(0x56), "V"), (Some(0x05), "Mouse 4"), (Some(0x06), "Mouse 5"), (Some(0xA4), "Left Alt")];
+        let levels: [(f32, &'static str); 3] = [(0.03, "Low"), (0.01, "Medium"), (0.004, "High")];
+        let input_mode = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(ui::label("INPUT MODE", cx))
+            .child(div().flex().flex_wrap().gap_2().children(keys.into_iter().map(|(k, label)| {
+                chip(SharedString::from(format!("ptt-{label}")), label, ptt == k).on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.ptt_key = k;
+                    this.settings.save();
+                    cx.notify();
+                }))
+            })))
+            .when(ptt.is_none(), |d| {
+                d.child(ui::label("INPUT SENSITIVITY", cx)).child(div().flex().gap_2().children(levels.into_iter().map(|(v, label)| {
+                    chip(SharedString::from(format!("sens-{label}")), label, (sens - v).abs() < 1e-6).on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.sensitivity = v;
+                        this.settings.save();
+                        cx.notify();
+                    }))
+                })))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.surface))
+                    .child(div().text_color(c(t.header)).child("Noise suppression"))
+                    .child(ui::toggle("ns", ns, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.noise_suppression = !ns;
+                        this.settings.save();
+                        cx.notify();
+                    }))),
+            );
         let cur_in = self.settings.input_device.clone();
         let cur_out = self.settings.output_device.clone();
         div()
@@ -229,11 +282,12 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .child(section_title("Voice", cx))
+            .child(input_mode)
             .child(ui::label("INPUT DEVICE", cx))
             .child(list("in", inputs, cur_in, cx))
             .child(ui::label("OUTPUT DEVICE", cx))
             .child(list("out", outputs, cur_out, cx))
-            .child(div().text_sm().text_color(c(t.muted)).child("Changes apply the next time you join a call."))
+            .child(div().text_sm().text_color(c(t.muted)).child("Device changes apply the next time you join a call."))
     }
 
     fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {

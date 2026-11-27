@@ -29,7 +29,7 @@ The single public release is cut when every box is checked.
 - [x] Member list (live, with role groups and presence), profile cards with bio and Message button
 - [x] Threads under channels, forum post lists, pinned messages, message search, Friends page (online/all/pending/blocked, accept/ignore), desktop notifications for DMs and mentions
 - [ ] Polls, per-channel mute settings
-- [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting
+- [x] Voice extras: noise suppression (RNNoise), push-to-talk, input sensitivity, per-user volume (VolumeBooster raises the cap)
 - [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails
 - [ ] Remaining UI-flag plugins wired; more Vencord ports
 - [x] Tray icon, close-to-tray, open on startup (minimized), single instance

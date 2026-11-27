@@ -24,12 +24,12 @@ const VAD_HANGOVER: Duration = Duration::from_millis(300);
 
 /// What a connection carries besides voice.
 pub enum Media {
-    /// A normal voice call (mic + speakers).
-    Call,
+    /// A voice call (mic + speakers). Others' cameras go to `video` as (user, frame).
+    Call { video: Option<mpsc::UnboundedSender<(u64, VideoFrame)>> },
     /// Our Go Live stream: capture `source` and send it, plus system audio.
     GoLive { source: Source, config: StreamConfig },
-    /// Watching someone's stream: decoded frames go to `frames`.
-    Watch { frames: mpsc::UnboundedSender<VideoFrame> },
+    /// Watching someone's stream: decoded frames go to `frames` as (user, frame).
+    Watch { frames: mpsc::UnboundedSender<(u64, VideoFrame)> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,8 @@ pub enum Status {
 
 #[derive(Debug)]
 enum Cmd {
+    /// Start (camera index) or stop the webcam.
+    Camera(Option<usize>),
     Mute(bool),
     Deaf(bool),
     Volume(u64, u32),
@@ -79,6 +81,12 @@ impl VoiceHandle {
     pub fn disconnect(&self) {
         let _ = self.tx.send(Cmd::Disconnect);
     }
+    /// Turn the webcam on (device index) or off. The app must also set
+    /// `self_video` in its voice state.
+    pub fn set_camera(&self, camera: Option<usize>) {
+        let _ = self.tx.send(Cmd::Camera(camera));
+    }
+
     pub fn set_noise_suppression(&self, on: bool) {
         self.shared.noise_suppression.store(on, Ordering::Relaxed);
     }
@@ -145,9 +153,9 @@ async fn run(
     state: Arc<Mutex<State>>,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
-    let video_enabled = !matches!(media, Media::Call);
+    let video_enabled = true;
     let audio_mode = match &media {
-        Media::Call => AudioMode::Call,
+        Media::Call { .. } => AudioMode::Call,
         Media::GoLive { .. } => AudioMode::Loopback,
         Media::Watch { .. } => AudioMode::ListenOnly,
     };
@@ -160,19 +168,32 @@ async fn run(
     let video_start = Instant::now();
     // Watch: decode on a plain thread so the network loop never stalls.
     let mut depack = Depacketizer::default();
-    let mut decode_tx: Option<std::sync::mpsc::Sender<Vec<u8>>> = None;
-    let mut need_keyframe = true;
+    let mut decode_tx: Option<std::sync::mpsc::Sender<(u32, u64, Vec<u8>)>> = None;
+    // Keeps the webcam running while set; dropping it stops capture.
+    let mut _camera: Option<screen::Capture> = None;
+    let mut need_keyframe: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut last_pli = Instant::now() - Duration::from_secs(10);
-    if let Media::Watch { frames } = &media {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let frames = frames.clone();
+    let frames_out = match &media {
+        Media::Watch { frames } => Some(frames.clone()),
+        Media::Call { video } => video.clone(),
+        Media::GoLive { .. } => None,
+    };
+    if let Some(frames) = frames_out {
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, u64, Vec<u8>)>();
         std::thread::Builder::new()
             .name("driftcord-decode".into())
             .spawn(move || {
-                let Ok(mut dec) = screen::H264Decoder::new() else { return };
-                while let Ok(au) = rx.recv() {
+                let mut decs: HashMap<u32, screen::H264Decoder> = HashMap::new();
+                while let Ok((ssrc, user, au)) = rx.recv() {
+                    let dec = match decs.entry(ssrc) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => match screen::H264Decoder::new() {
+                            Ok(d) => e.insert(d),
+                            Err(_) => continue,
+                        },
+                    };
                     if let Some(f) = dec.decode(&au) {
-                        if frames.send(f).is_err() {
+                        if frames.send((user, f)).is_err() {
                             return;
                         }
                     }
@@ -246,7 +267,8 @@ async fn run(
                                 let ms = d["heartbeat_interval"].as_f64().unwrap_or(13_750.0) as u64;
                                 heartbeat = tokio::time::interval(Duration::from_millis(ms));
                                 hello = true;
-                                send_json!(server.identify(video_enabled));
+                                let kind = if matches!(media, Media::GoLive { .. }) { "screen" } else { "video" };
+                                send_json!(server.identify_as(video_enabled, kind));
                             }
                             op::READY => {
                                 ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
@@ -341,12 +363,12 @@ async fn run(
                 let Some(mut frame) = shared.take_frame() else { continue };
                 let muted = shared.muted.load(Ordering::Relaxed) || shared.deafened.load(Ordering::Relaxed);
                 // Noise suppression is for the mic only, never for Go Live system audio.
-                if matches!(media, Media::Call) && shared.noise_suppression.load(Ordering::Relaxed) {
+                if matches!(media, Media::Call { .. }) && shared.noise_suppression.load(Ordering::Relaxed) {
                     denoiser.process(&mut frame);
                 }
                 let ptt = shared.ptt_key.load(Ordering::Relaxed);
                 let threshold = f32::from_bits(shared.vad_threshold.load(Ordering::Relaxed));
-                let talking = if !matches!(media, Media::Call) {
+                let talking = if !matches!(media, Media::Call { .. }) {
                     // Go Live audio: send whenever there's sound.
                     if audio::rms(&frame) > 0.0005 { last_voice = Instant::now(); }
                     last_voice.elapsed() < VAD_HANGOVER
@@ -427,7 +449,8 @@ async fn run(
                             None if !dave.active() => au,
                             None => continue,
                         };
-                        if need_keyframe && !video::is_keyframe(&au) {
+                        let fresh = !need_keyframe.contains(&their_ssrc);
+                        if fresh && !video::is_keyframe(&au) {
                             // Ask the streamer for a keyframe (RTCP PLI), at most once a second.
                             if last_pli.elapsed() > Duration::from_secs(1) {
                                 last_pli = Instant::now();
@@ -441,8 +464,8 @@ async fn run(
                             }
                             continue;
                         }
-                        need_keyframe = false;
-                        let _ = dtx.send(au);
+                        need_keyframe.insert(their_ssrc);
+                        let _ = dtx.send((their_ssrc, user.unwrap_or(0), au));
                     }
                     continue;
                 }
@@ -473,6 +496,22 @@ async fn run(
                         return Ok(());
                     }
                     Some(Cmd::Mute(m)) => shared.muted.store(m, Ordering::Relaxed),
+                    Some(Cmd::Camera(cam)) => {
+                        let cfg = StreamConfig { max_width: 1280, max_height: 720, fps: 30, bitrate: 2_000_000 };
+                        match cam {
+                            Some(index) => {
+                                send_json!(gateway::video(ssrc, video_ssrc, rtx_ssrc, cfg.max_width, cfg.max_height, cfg.fps, cfg.bitrate));
+                                match screen::start_camera(index, cfg, au_tx.clone()) {
+                                    Ok(c) => _camera = Some(c),
+                                    Err(e) => tracing::warn!("camera: {e}"),
+                                }
+                            }
+                            None => {
+                                _camera = None;
+                                send_json!(gateway::video(ssrc, 0, 0, 0, 0, 0, 0));
+                            }
+                        }
+                    }
                     Some(Cmd::Deaf(d)) => shared.deafened.store(d, Ordering::Relaxed),
                     Some(Cmd::Volume(u, pct)) => {
                         let g = pct as f32 / 100.0;

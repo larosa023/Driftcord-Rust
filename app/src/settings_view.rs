@@ -275,6 +275,25 @@ impl SettingsView {
                         cx.notify();
                     }))),
             );
+        let cams = dc_voice::screen::cameras();
+        let cur_cam = self.settings.camera;
+        let camera_list = div().flex().flex_col().gap_1().children(cams.into_iter().enumerate().map(|(i, name)| {
+            let sel = i == cur_cam;
+            div()
+                .id(SharedString::from(format!("cam-{i}")))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if sel { c(t.selected) } else { c(t.surface) })
+                .text_color(if sel { c(t.header) } else { c(t.text) })
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.camera = i;
+                    this.settings.save();
+                    cx.notify();
+                }))
+        }));
         let cur_in = self.settings.input_device.clone();
         let cur_out = self.settings.output_device.clone();
         div()
@@ -287,6 +306,8 @@ impl SettingsView {
             .child(list("in", inputs, cur_in, cx))
             .child(ui::label("OUTPUT DEVICE", cx))
             .child(list("out", outputs, cur_out, cx))
+            .child(ui::label("CAMERA", cx))
+            .child(camera_list)
             .child(div().text_sm().text_color(c(t.muted)).child("Device changes apply the next time you join a call."))
     }
 

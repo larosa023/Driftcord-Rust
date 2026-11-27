@@ -134,6 +134,8 @@ impl H264Decoder {
 pub struct Capture {
     #[cfg(windows)]
     control: Option<windows_capture::capture::CaptureControl<win::Handler, Box<dyn std::error::Error + Send + Sync>>>,
+    /// Camera thread stop flag.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Drop for Capture {
@@ -142,6 +144,85 @@ impl Drop for Capture {
         if let Some(c) = self.control.take() {
             let _ = c.stop();
         }
+        if let Some(s) = &self.stop {
+            s.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Webcam names, in device order.
+pub fn cameras() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        nokhwa::query(nokhwa::utils::ApiBackend::Auto).map(|l| l.iter().map(|c| c.human_name()).collect()).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Start the webcam (`index` into [`cameras`]); encoded frames go to `tx`.
+pub fn start_camera(index: usize, cfg: StreamConfig, tx: UnboundedSender<Vec<u8>>) -> Result<Capture, String> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        let flag = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::Builder::new()
+            .name("driftcord-camera".into())
+            .spawn(move || {
+                use nokhwa::pixel_format::RgbAFormat;
+                use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+                let fmt = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+                let mut cam = match nokhwa::Camera::new(CameraIndex::Index(index as u32), fmt) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                if let Err(e) = cam.open_stream() {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+                let mut enc = match H264Encoder::new(cfg) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let interval = std::time::Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
+                let mut last = std::time::Instant::now() - interval;
+                while !flag.load(Ordering::Relaxed) && !tx.is_closed() {
+                    let Ok(buf) = cam.frame() else { continue };
+                    if last.elapsed() < interval {
+                        continue;
+                    }
+                    last = std::time::Instant::now();
+                    let Ok(image) = buf.decode_image::<RgbAFormat>() else { continue };
+                    let (w, h) = (image.width(), image.height());
+                    if let Ok(au) = enc.encode_rgba(image.as_raw(), w, h) {
+                        if !au.is_empty() {
+                            let _ = tx.send(au);
+                        }
+                    }
+                }
+                let _ = cam.stop_stream();
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|e| e.to_string())??;
+        return Ok(Capture { control: None, stop: Some(stop) });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (index, cfg, tx, stop);
+        Err("Camera is only available on Windows.".into())
     }
 }
 
@@ -284,7 +365,7 @@ mod win {
             );
             Handler::start_free_threaded(settings).map_err(|e| e.to_string())?
         };
-        Ok(Capture { control: Some(control) })
+        Ok(Capture { control: Some(control), stop: None })
     }
 }
 

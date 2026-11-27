@@ -37,6 +37,10 @@ struct Voice {
     channel: Snowflake,
     session_id: Option<String>,
     handle: Option<dc_voice::VoiceHandle>,
+    camera_on: bool,
+    /// user → latest camera frame
+    tiles: std::collections::HashMap<u64, Arc<gpui::RenderImage>>,
+    _frames: Option<Task<()>>,
 }
 
 pub struct MainView {
@@ -1611,7 +1615,7 @@ impl MainView {
             return;
         }
         self.leave_voice(cx);
-        self.voice = Some(Voice { guild, channel, session_id: None, handle: None });
+        self.voice = Some(Voice { guild, channel, session_id: None, handle: None, camera_on: false, tiles: Default::default(), _frames: None });
         self.client.gateway.voice_state(guild.map(|g| g.to_string()), Some(channel.to_string()), self.self_mute, self.self_deaf);
         // Redraw a few times a second for speaking indicators.
         self._voice_ticker = Some(cx.spawn(async move |this, cx| loop {
@@ -1663,9 +1667,97 @@ impl MainView {
                 h.set_mute(self.self_mute);
                 h.set_deaf(self.self_deaf);
             }
-            self.client.gateway.voice_state(v.guild.map(|g| g.to_string()), Some(v.channel.to_string()), self.self_mute, self.self_deaf);
+            self.client.gateway.send(dc_core::gateway::GatewayCommand::VoiceState {
+                guild_id: v.guild.map(|g| g.to_string()),
+                channel_id: Some(v.channel.to_string()),
+                self_mute: self.self_mute,
+                self_deaf: self.self_deaf,
+                self_video: v.camera_on,
+            });
         }
         cx.notify();
+    }
+
+    fn toggle_camera(&mut self, cx: &mut Context<Self>) {
+        let index = crate::config::Settings::load().camera;
+        let me = self.client.store.read().me.as_ref().map(|u| u.id.0);
+        if let Some(v) = self.voice.as_mut() {
+            v.camera_on = !v.camera_on;
+            if let Some(h) = &v.handle {
+                h.set_camera(v.camera_on.then_some(index));
+            }
+            if !v.camera_on {
+                if let Some(old) = me.and_then(|m| v.tiles.remove(&m)) {
+                    cx.drop_image(old, None);
+                }
+            }
+        }
+        self.push_voice_flags(cx);
+    }
+
+    /// The call grid: everyone in the voice channel, with camera video when on.
+    fn render_call(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let v = self.voice.as_ref()?;
+        if self.channel != Some(v.channel) {
+            return None;
+        }
+        let s = self.client.store.read();
+        let name = s.channels.get(&v.channel).and_then(|c| c.name.clone()).unwrap_or_else(|| "Call".into());
+        let speaking: Vec<u64> = v.handle.as_ref().map(|h| h.speaking()).unwrap_or_default();
+        let mut people: Vec<(u64, String, String)> = s
+            .voice_members(v.channel)
+            .into_iter()
+            .map(|vs| {
+                let u = s.users.get(&vs.user_id);
+                (vs.user_id.0, u.map(|u| u.display_name().to_string()).unwrap_or_default(), u.map(|u| u.avatar_url(128)).unwrap_or_default())
+            })
+            .collect();
+        people.sort_by(|a, b| a.1.cmp(&b.1));
+        drop(s);
+        let tiles = people.into_iter().map(|(uid, name, avatar)| {
+            let talking = speaking.contains(&uid);
+            div()
+                .w(px(320.))
+                .h(px(180.))
+                .relative()
+                .rounded_lg()
+                .overflow_hidden()
+                .bg(c(t.rail))
+                .border_2()
+                .border_color(if talking { c(t.success) } else { c(t.border) })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match v.tiles.get(&uid) {
+                    Some(frame) => img(frame.clone()).size_full().object_fit(gpui::ObjectFit::Cover).into_any_element(),
+                    None => ui::avatar(avatar, 72.).into_any_element(),
+                })
+                .child(div().absolute().bottom(px(6.)).left(px(8.)).px_2().rounded_md().bg(ca(dc_themes::Color(0x000000), 0.6)).text_sm().text_color(gpui::white()).child(name))
+        });
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(gpui::black())
+                .child(
+                    div()
+                        .h(px(48.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .bg(c(t.chat))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.header))
+                        .child(format!("🔊 {name}")),
+                )
+                .child(div().id("call-grid").flex_1().overflow_y_scroll().p_4().flex().flex_wrap().gap_3().justify_center().content_center().children(tiles))
+                .into_any_element(),
+        )
     }
 
     fn on_voice_dispatch(&mut self, name: &str, d: &serde_json::Value, cx: &mut Context<Self>) {
@@ -1709,7 +1801,25 @@ impl MainView {
         let settings = crate::config::Settings::load();
         let devices = dc_voice::audio::Devices { input: settings.input_device.clone(), output: settings.output_device.clone() };
         let _g = runtime::handle().enter();
-        let h = dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf, dc_voice::Media::Call);
+        let (vtx, mut vrx) = tokio::sync::mpsc::unbounded_channel::<(u64, dc_voice::screen::VideoFrame)>();
+        v._frames = Some(cx.spawn(async move |this, cx| {
+            while let Some((user, f)) = vrx.recv().await {
+                let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { continue };
+                let img = Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                let ok = this.update(cx, |this, cx| {
+                    if let Some(v) = this.voice.as_mut() {
+                        if let Some(old) = v.tiles.insert(user, img) {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        }));
+        let h = dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf, dc_voice::Media::Call { video: Some(vtx) });
         apply_voice_settings(&h, &settings);
         v.handle = Some(h);
         cx.notify();
@@ -1839,11 +1949,11 @@ impl MainView {
                 let media = match s.send.clone() {
                     Some((source, config)) => dc_voice::Media::GoLive { source, config },
                     None => {
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<dc_voice::screen::VideoFrame>();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, dc_voice::screen::VideoFrame)>();
                         s._frames = Some(cx.spawn(async move |this, cx| {
-                            while let Some(mut f) = rx.recv().await {
+                            while let Some((_, mut f)) = rx.recv().await {
                                 // Only show the newest frame if we fell behind.
-                                while let Ok(newer) = rx.try_recv() {
+                                while let Ok((_, newer)) = rx.try_recv() {
                                     f = newer;
                                 }
                                 let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { continue };
@@ -2065,6 +2175,20 @@ impl MainView {
                         .when_some(extra, |d, e| d.child(div().text_xs().text_color(c(t.muted)).truncate().child(e))),
                 )
                 .child({
+                    let on = v.camera_on;
+                    div()
+                        .id("camera")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(if on { c(t.success) } else { c(t.text) })
+                        .hover(|d| d.bg(c(t.hover)))
+                        .child(if on { "📷 On" } else { "📷" })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx)))
+                })
+                .child({
                     let live = self.going_live.is_some();
                     div()
                         .id("go-live")
@@ -2228,7 +2352,11 @@ impl MainView {
                             div()
                                 .child(
                                     channel_row(("vc", id.0), format!("🔊 {name}"), in_it, false, 0, cx)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.join_voice(guild, id, cx))),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.join_voice(guild, id, cx);
+                                            this.channel = Some(id);
+                                            cx.notify();
+                                        })),
                                 )
                                 .children(members)
                                 .into_any_element()
@@ -2982,7 +3110,7 @@ impl Render for MainView {
             .text_color(c(t.text))
             .child(self.render_rail(cx))
             .child(self.render_sidebar(cx))
-            .child(match self.render_stream_view(cx) {
+            .child(match self.render_stream_view(cx).or_else(|| self.render_call(cx)) {
                 Some(v) => v,
                 None => self.render_chat(cx).into_any_element(),
             })

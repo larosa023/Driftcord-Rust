@@ -25,3 +25,5 @@ nnnoiseless = "0.5"
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"
 windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+wasapi = "0.22"
+nokhwa = { version = "0.10", default-features = false, features = ["input-msmf"] }

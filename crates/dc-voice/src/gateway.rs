@@ -52,6 +52,11 @@ impl VoiceServer {
     }
 
     pub fn identify(&self, video: bool) -> Value {
+        self.identify_as(video, "video")
+    }
+
+    /// `kind` is "video" for cameras in a call, "screen" for Go Live.
+    pub fn identify_as(&self, video: bool, kind: &str) -> Value {
         let mut d = json!({
             "server_id": self.server_id,
             "user_id": self.user_id,
@@ -61,7 +66,7 @@ impl VoiceServer {
             "max_dave_protocol_version": DAVE_PROTOCOL_VERSION,
         });
         if video {
-            d["streams"] = json!([{ "type": "screen", "rid": "100", "quality": 100 }]);
+            d["streams"] = json!([{ "type": kind, "rid": "100", "quality": 100 }]);
         }
         json!({ "op": op::IDENTIFY, "d": d })
     }
@@ -91,12 +96,13 @@ pub fn select_protocol(ip: &str, port: u16) -> Value {
 
 /// Announce our Go Live video stream (op 12).
 pub fn video(audio_ssrc: u32, video_ssrc: u32, rtx_ssrc: u32, width: u32, height: u32, fps: u32, bitrate: u32) -> Value {
+    let active = video_ssrc != 0;
     json!({ "op": op::VIDEO, "d": {
         "audio_ssrc": audio_ssrc,
         "video_ssrc": video_ssrc,
         "rtx_ssrc": rtx_ssrc,
         "streams": [{
-            "type": "video", "rid": "100", "ssrc": video_ssrc, "rtx_ssrc": rtx_ssrc, "active": true, "quality": 100,
+            "type": "video", "rid": "100", "ssrc": video_ssrc, "rtx_ssrc": rtx_ssrc, "active": active, "quality": 100,
             "max_bitrate": bitrate, "max_framerate": fps,
             "max_resolution": { "type": "fixed", "width": width, "height": height }
         }]

@@ -269,9 +269,26 @@ fn open_streams(s: &Arc<Shared>, devices: &Devices, mode: AudioMode) -> Result<(
     let host = cpal::default_host();
     let err = |e: cpal::StreamError| tracing::warn!("audio stream: {e}");
 
+    // Go Live audio on Windows: everything playing except Driftcord itself,
+    // so viewers don't hear the call echoed back.
+    #[cfg(windows)]
+    if mode == AudioMode::Loopback {
+        let sh = s.clone();
+        std::thread::Builder::new()
+            .name("driftcord-loopback".into())
+            .spawn(move || {
+                if let Err(e) = process_loopback(&sh) {
+                    tracing::warn!("process loopback failed: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
     // Microphone, or the speakers themselves for loopback (WASAPI supports
     // opening an input stream on an output device).
     let input = match mode {
+        #[cfg(windows)]
+        AudioMode::Loopback => None,
         AudioMode::Call => host.input_devices().ok().and_then(|d| pick(d, &devices.input)).or_else(|| host.default_input_device()),
         AudioMode::Loopback => host.output_devices().ok().and_then(|d| pick(d, &devices.output)).or_else(|| host.default_output_device()),
         AudioMode::ListenOnly => None,
@@ -371,6 +388,40 @@ fn open_streams(s: &Arc<Shared>, devices: &Devices, mode: AudioMode) -> Result<(
         None => None,
     };
     Ok((in_stream, out_stream))
+}
+
+#[cfg(windows)]
+fn process_loopback(s: &Arc<Shared>) -> Result<(), String> {
+    use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+    let _ = wasapi::initialize_mta();
+    let format = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, CHANNELS, None);
+    let mut client = AudioClient::new_application_loopback_client(std::process::id(), false).map_err(|e| e.to_string())?;
+    client
+        .initialize_client(&format, &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 })
+        .map_err(|e| e.to_string())?;
+    let events = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+    client.start_stream().map_err(|e| e.to_string())?;
+    let mut bytes = VecDeque::new();
+    while !s.stop.load(Ordering::Relaxed) {
+        if events.wait_for_event(100).is_err() {
+            continue;
+        }
+        if capture.read_from_device_to_deque(&mut bytes).is_err() {
+            continue;
+        }
+        let n = bytes.len() / 4;
+        let mut q = s.capture.lock();
+        for _ in 0..n {
+            let b = [bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap()];
+            q.push_back(f32::from_le_bytes(b));
+        }
+        while q.len() > FRAME * CHANNELS * 10 {
+            q.pop_front();
+        }
+    }
+    let _ = client.stop_stream();
+    Ok(())
 }
 
 /// Root-mean-square level of a frame, 0.0–1.0.

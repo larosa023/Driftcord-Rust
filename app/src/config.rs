@@ -48,6 +48,8 @@ pub struct Settings {
     #[serde(default)]
     pub pinned_dms: Vec<String>,
     #[serde(default)]
+    pub camera: usize,
+    #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
     pub output_device: Option<String>,

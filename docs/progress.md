@@ -30,7 +30,7 @@ The single public release is cut when every box is checked.
 - [x] Threads under channels, forum post lists, pinned messages, message search, Friends page (online/all/pending/blocked, accept/ignore), desktop notifications for DMs and mentions
 - [x] Polls (results and voting), mute servers and channels (dimmed, no notifications)
 - [x] Voice extras: noise suppression (RNNoise), push-to-talk, input sensitivity, per-user volume (VolumeBooster raises the cap)
-- [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails
+- [x] Camera in calls with a call grid showing everyone's video; Go Live audio leaves out Driftcord's own sound (Windows process loopback)
 - [ ] Remaining UI-flag plugins wired; more Vencord ports
 - [x] Tray icon, close-to-tray, open on startup (minimized), single instance
 - [ ] Remember window size/position, global keybinds

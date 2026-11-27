@@ -16,6 +16,7 @@ pub mod op {
     pub const HELLO: u8 = 8;
     pub const RESUMED: u8 = 9;
     pub const VIDEO: u8 = 12;
+    pub const CLIENTS_CONNECT: u8 = 11;
     pub const CLIENT_DISCONNECT: u8 = 13;
     // DAVE (end-to-end encryption)
     pub const DAVE_PREPARE_TRANSITION: u8 = 21;

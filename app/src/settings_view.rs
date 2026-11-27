@@ -15,6 +15,7 @@ pub enum Event {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Appearance,
+    Voice,
     Plugins,
     Updates,
     Account,
@@ -25,13 +26,14 @@ pub struct SettingsView {
     tab: Tab,
     settings: Settings,
     notice: Option<SharedString>,
+    devices: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl EventEmitter<Event> for SettingsView {}
 
 impl SettingsView {
     pub fn new(plugins: Arc<Registry>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { plugins, tab: Tab::Appearance, settings: Settings::load(), notice: None }
+        Self { plugins, tab: Tab::Appearance, settings: Settings::load(), notice: None, devices: None }
     }
 
     fn set_theme(&mut self, id: String, cx: &mut Context<Self>) {
@@ -189,6 +191,50 @@ impl SettingsView {
             })))
     }
 
+    fn render_voice(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let (inputs, outputs) = self.devices.get_or_insert_with(dc_voice::audio::list_devices).clone();
+        let list = |kind: &'static str, names: Vec<String>, current: Option<String>, cx: &mut Context<Self>| {
+            let mut all = vec![None];
+            all.extend(names.into_iter().map(Some));
+            div().flex().flex_col().gap_1().children(all.into_iter().enumerate().map(|(i, name)| {
+                let selected = name == current;
+                let label = name.clone().unwrap_or_else(|| "Default".into());
+                div()
+                    .id(SharedString::from(format!("{kind}-{i}")))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if selected { c(t.selected) } else { c(t.surface) })
+                    .text_color(if selected { c(t.header) } else { c(t.text) })
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if kind == "in" {
+                            this.settings.input_device = name.clone();
+                        } else {
+                            this.settings.output_device = name.clone();
+                        }
+                        this.settings.save();
+                        cx.notify();
+                    }))
+            }))
+        };
+        let cur_in = self.settings.input_device.clone();
+        let cur_out = self.settings.output_device.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Voice", cx))
+            .child(ui::label("INPUT DEVICE", cx))
+            .child(list("in", inputs, cur_in, cx))
+            .child(ui::label("OUTPUT DEVICE", cx))
+            .child(list("out", outputs, cur_out, cx))
+            .child(div().text_sm().text_color(c(t.muted)).child("Changes apply the next time you join a call."))
+    }
+
     fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let auto = self.settings.auto_update;
@@ -233,9 +279,10 @@ fn section_title(text: &'static str, cx: &gpui::App) -> impl IntoElement {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Account, "My Account")];
+        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Voice, "Voice & Audio"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Account, "My Account")];
         let content = match self.tab {
             Tab::Appearance => self.render_appearance(cx).into_any_element(),
+            Tab::Voice => self.render_voice(cx).into_any_element(),
             Tab::Plugins => self.render_plugins(cx).into_any_element(),
             Tab::Updates => self.render_updates(cx).into_any_element(),
             Tab::Account => self.render_account(cx).into_any_element(),

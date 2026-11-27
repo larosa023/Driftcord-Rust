@@ -302,6 +302,13 @@ impl Rest {
         self.get(&format!("/guilds/{guild}/messages/search?content={q}")).await
     }
 
+    /// Ring the other people in a DM / group DM call.
+    pub async fn ring(&self, channel: Snowflake) -> Result<(), RestError> {
+        self.send(Method::POST, &format!("/channels/{channel}/call/ring"), |b| b.json(&json!({ "recipients": null })))
+            .await?;
+        Ok(())
+    }
+
     pub async fn open_dm(&self, user: Snowflake) -> Result<Channel, RestError> {
         self.post_json("/users/@me/channels", &json!({ "recipients": [user] })).await
     }

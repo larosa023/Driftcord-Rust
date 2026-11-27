@@ -19,6 +19,14 @@ use std::time::{Duration, Instant};
 
 pub struct LoggedOut;
 
+/// A voice call we're in or joining.
+struct Voice {
+    guild: Option<Snowflake>,
+    channel: Snowflake,
+    session_id: Option<String>,
+    handle: Option<dc_voice::VoiceHandle>,
+}
+
 pub struct MainView {
     client: Client,
     plugins: Arc<Registry>,
@@ -36,6 +44,10 @@ pub struct MainView {
     history_done: HashSet<Snowflake>,
     last_typing: Option<Instant>,
     update_ready: Option<String>,
+    voice: Option<Voice>,
+    self_mute: bool,
+    self_deaf: bool,
+    _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subs: Vec<gpui::Subscription>,
 }
@@ -96,11 +108,14 @@ impl MainView {
                         dc_core::auth::forget_token();
                         cx.emit(LoggedOut);
                     }
-                    ClientNotice::Dispatch(name, _) => {
+                    ClientNotice::Dispatch(name, data) => {
                         if name == "READY" || name == "RESUMED" {
                             this.reconnecting = false;
                             this.connecting = false;
                             cx.notify();
+                        }
+                        if name == "VOICE_STATE_UPDATE" || name == "VOICE_SERVER_UPDATE" {
+                            this.on_voice_dispatch(&name, &data, cx);
                         }
                     }
                 });
@@ -150,6 +165,10 @@ impl MainView {
             history_done: HashSet::new(),
             last_typing: None,
             update_ready: None,
+            voice: None,
+            self_mute: false,
+            self_deaf: false,
+            _voice_ticker: None,
             _tasks: tasks,
             _subs: subs,
         }
@@ -347,6 +366,176 @@ impl MainView {
         cx.notify();
     }
 
+    // ── Voice ───────────────────────────────────────────────────────────────
+
+    fn join_voice(&mut self, guild: Option<Snowflake>, channel: Snowflake, cx: &mut Context<Self>) {
+        if self.voice.as_ref().is_some_and(|v| v.channel == channel) {
+            return;
+        }
+        self.leave_voice(cx);
+        self.voice = Some(Voice { guild, channel, session_id: None, handle: None });
+        self.client.gateway.voice_state(guild.map(|g| g.to_string()), Some(channel.to_string()), self.self_mute, self.self_deaf);
+        // Redraw a few times a second for speaking indicators.
+        self._voice_ticker = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn call_dm(&mut self, channel: Snowflake, cx: &mut Context<Self>) {
+        self.join_voice(None, channel, cx);
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.ring(channel).await;
+        });
+    }
+
+    fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self.voice.take() {
+            if let Some(h) = v.handle {
+                h.disconnect();
+            }
+            self.client.gateway.voice_state(v.guild.map(|g| g.to_string()), None, self.self_mute, self.self_deaf);
+        }
+        self._voice_ticker = None;
+        cx.notify();
+    }
+
+    fn set_mute(&mut self, mute: bool, cx: &mut Context<Self>) {
+        self.self_mute = mute;
+        if !mute {
+            self.self_deaf = false;
+        }
+        self.push_voice_flags(cx);
+    }
+
+    fn set_deaf(&mut self, deaf: bool, cx: &mut Context<Self>) {
+        self.self_deaf = deaf;
+        self.push_voice_flags(cx);
+    }
+
+    fn push_voice_flags(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &self.voice {
+            if let Some(h) = &v.handle {
+                h.set_mute(self.self_mute);
+                h.set_deaf(self.self_deaf);
+            }
+            self.client.gateway.voice_state(v.guild.map(|g| g.to_string()), Some(v.channel.to_string()), self.self_mute, self.self_deaf);
+        }
+        cx.notify();
+    }
+
+    fn on_voice_dispatch(&mut self, name: &str, d: &serde_json::Value, cx: &mut Context<Self>) {
+        let me = self.client.store.read().me.as_ref().map(|u| u.id);
+        let Some(me) = me else { return };
+        let Some(v) = self.voice.as_mut() else { return };
+        if name == "VOICE_STATE_UPDATE" {
+            if d["user_id"].as_str() != Some(&me.to_string()) {
+                return;
+            }
+            if d["channel_id"].is_null() {
+                // Moved out or disconnected elsewhere.
+                if let Some(h) = v.handle.take() {
+                    h.disconnect();
+                }
+                self.voice = None;
+                self._voice_ticker = None;
+                cx.notify();
+                return;
+            }
+            v.session_id = d["session_id"].as_str().map(String::from);
+            return;
+        }
+        // VOICE_SERVER_UPDATE
+        let (Some(token), Some(endpoint)) = (d["token"].as_str(), d["endpoint"].as_str()) else { return };
+        let Some(session_id) = v.session_id.clone() else { return };
+        let server_id = d["guild_id"].as_str().or_else(|| d["channel_id"].as_str()).unwrap_or_default().to_string();
+        let server = dc_voice::VoiceServer {
+            server_id,
+            user_id: me.to_string(),
+            session_id,
+            token: token.to_string(),
+            endpoint: endpoint.to_string(),
+        };
+        if let Some(old) = v.handle.take() {
+            old.disconnect();
+        }
+        let settings = crate::config::Settings::load();
+        let devices = dc_voice::audio::Devices { input: settings.input_device, output: settings.output_device };
+        let _g = runtime::handle().enter();
+        v.handle = Some(dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf));
+        cx.notify();
+    }
+
+    fn render_voice_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let v = self.voice.as_ref()?;
+        let s = self.client.store.read();
+        let chan = s.channels.get(&v.channel);
+        let place = match (chan.and_then(|c| c.name.clone()), v.guild.and_then(|g| s.guilds.get(&g))) {
+            (Some(n), Some(g)) => format!("{n} / {}", g.name),
+            (Some(n), None) => n,
+            (None, _) => "Call".into(),
+        };
+        drop(s);
+        let (label, color) = match v.handle.as_ref().map(|h| h.status()) {
+            Some(dc_voice::Status::Connected) => ("Voice Connected", t.success),
+            Some(dc_voice::Status::Disconnected(_)) => ("Voice Disconnected", t.danger),
+            _ => ("Connecting…", t.warning),
+        };
+        let extra = v.handle.as_ref().and_then(|h| {
+            let mut parts = vec![];
+            if self.plugins.is_enabled("CallTimer") && h.status() == dc_voice::Status::Connected {
+                let secs = h.connected_for().as_secs();
+                parts.push(format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
+            }
+            if let Some(code) = h.privacy_code() {
+                parts.push(format!("🔒 {code}"));
+            }
+            if let dc_voice::Status::Disconnected(r) = h.status() {
+                parts.push(r);
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        });
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_2()
+                .border_b_1()
+                .border_color(c(t.border))
+                .bg(c(t.rail.mix(t.sidebar, 0.5)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(color)).child(label))
+                        .child(div().text_xs().text_color(c(t.muted)).truncate().child(place))
+                        .when_some(extra, |d, e| d.child(div().text_xs().text_color(c(t.muted)).truncate().child(e))),
+                )
+                .child(
+                    div()
+                        .id("leave-voice")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(c(t.danger))
+                        .hover(|d| d.bg(c(t.hover)))
+                        .child("📞✕")
+                        .on_click(cx.listener(|this, _, _, cx| this.leave_voice(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     // ── Rendering ───────────────────────────────────────────────────────────
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -419,6 +608,7 @@ impl MainView {
                             .child(name.to_uppercase())
                             .into_any_element(),
                         k if k.is_voice() => {
+                            let speaking: Vec<u64> = self.voice.as_ref().and_then(|v| v.handle.as_ref()).map(|h| h.speaking()).unwrap_or_default();
                             let members: Vec<AnyElement> = s
                                 .voice_members(id)
                                 .into_iter()
@@ -434,15 +624,26 @@ impl MainView {
                                         .py(px(2.))
                                         .text_sm()
                                         .text_color(c(t.muted))
-                                        .child(ui::avatar(url, 20.))
+                                        .child(
+                                            div()
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(if speaking.contains(&v.user_id.0) { c(t.success) } else { gpui::transparent_black().into() })
+                                                .child(ui::avatar(url, 20.)),
+                                        )
                                         .child(uname)
                                         .when(v.self_mute || v.mute, |d| d.child("🔇"))
                                         .when(v.self_stream, |d| d.child(live_badge(cx)))
                                         .into_any_element()
                                 })
                                 .collect();
+                            let guild = ch.guild_id;
+                            let in_it = self.voice.as_ref().is_some_and(|v| v.channel == id);
                             div()
-                                .child(channel_row(("vc", id.0), format!("🔊 {name}"), false, false, 0, cx))
+                                .child(
+                                    channel_row(("vc", id.0), format!("🔊 {name}"), in_it, false, 0, cx)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.join_voice(guild, id, cx))),
+                                )
                                 .children(members)
                                 .into_any_element()
                         }
@@ -517,6 +718,7 @@ impl MainView {
                     .child(title),
             )
             .child(div().id("channels").flex_1().overflow_y_scroll().py_2().children(rows))
+            .children(self.render_voice_panel(cx))
             .child(self.render_user_panel(me, cx))
     }
 
@@ -533,6 +735,14 @@ impl MainView {
             .bg(c(t.rail.mix(t.sidebar, 0.5)))
             .child(ui::avatar(avatar, 32.))
             .child(div().flex_1().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
+            .child(icon_toggle("mute", if self.self_mute { "🎙✕" } else { "🎙" }, self.self_mute, cx).on_click(cx.listener(|this, _, _, cx| {
+                let m = !this.self_mute;
+                this.set_mute(m, cx)
+            })))
+            .child(icon_toggle("deaf", if self.self_deaf { "🎧✕" } else { "🎧" }, self.self_deaf, cx).on_click(cx.listener(|this, _, _, cx| {
+                let d = !this.self_deaf;
+                this.set_deaf(d, cx)
+            })))
             .child(
                 div()
                     .id("open-settings")
@@ -699,6 +909,7 @@ impl MainView {
             })
             .unwrap_or_default();
         let topic = chan.and_then(|c| c.topic.clone()).unwrap_or_default();
+        let is_dm = chan.is_some_and(|c| c.kind.is_dm());
         let typing: Vec<String> = self
             .channel
             .and_then(|ch| s.typing.get(&ch))
@@ -751,7 +962,22 @@ impl MainView {
                     .border_b_1()
                     .border_color(c(t.border))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
-                    .when(!topic.is_empty(), |d| d.child(div().flex_1().truncate().text_sm().text_color(c(t.muted)).child(topic))),
+                    .when(!topic.is_empty(), |d| d.child(div().flex_1().truncate().text_sm().text_color(c(t.muted)).child(topic)))
+                    .when(is_dm, |d| {
+                        let ch = self.channel.unwrap();
+                        d.child(div().flex_1()).child(
+                            div()
+                                .id("start-call")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(c(t.muted))
+                                .hover(|d| d.bg(c(t.hover)))
+                                .child("📞 Call")
+                                .on_click(cx.listener(move |this, _, _, cx| this.call_dm(ch, cx))),
+                        )
+                    }),
             )
             .when(self.reconnecting, |d| d.child(banner("Reconnecting…", c(t.warning))))
             .when_some(self.update_ready.clone(), |d, v| {
@@ -915,6 +1141,19 @@ fn channel_row(
                 .child(label),
         )
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn icon_toggle(id: &'static str, label: &'static str, active: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let t = tokens(cx);
+    div()
+        .id(id)
+        .px_1()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(if active { c(t.danger) } else { c(t.muted) })
+        .hover(|d| d.bg(c(t.hover)))
+        .child(label)
 }
 
 fn mention_pill(n: u32, cx: &App) -> impl IntoElement {

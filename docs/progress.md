@@ -13,6 +13,7 @@ The single public release is cut when every box is checked.
 - [x] Plugins: ClearURLs, SilentTyping, NoReplyMention, Unindent, TextReplace, MessageLogger, NoBlockedMessages, VolumeBooster, MessageClickActions (+ UI-flag plugins registered)
 - [x] Updater: GitHub release check, SHA-256 verify, swap on restart
 - [x] Voice transport: voice gateway v8 payloads, IP discovery, RTP, xchacha20 rtpsize encryption
+- [x] Voice calls: voice gateway, UDP, xchacha20 transport, DAVE E2EE (davey), Opus, WASAPI mic/speakers via cpal with resampling, voice-activity detection, mute/deafen, per-user volume, speaking indicators, DM calls with ring, device picker, call timer + privacy code
 - [x] App: login screen, server rail, channel list with categories/unreads/mentions, DM list, voice members, chat with grouping, replies, edits, attachments, embeds, reactions, typing, infinite history scroll, settings (themes, plugins, updates, log out)
 
 ## To do
@@ -21,7 +22,7 @@ The single public release is cut when every box is checked.
 - [ ] Multi-line composer, emoji/GIF/sticker pickers, uploads (drag-drop, paste), mentions autocomplete, slash commands
 - [ ] Permissions (hide unreadable channels; ShowHiddenChannels plugin), member list, profiles, roles colors
 - [ ] Threads & forums views, pins, search UI, polls, friends page, notifications, mute settings
-- [ ] Voice: WASAPI capture/playback, Opus, jitter buffer, DAVE (`davey`), noise suppression, PTT, devices, per-user volume
+- [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting
 - [ ] Video: camera, Go Live send (Windows Graphics Capture + WASAPI app audio) and watch, H.264
 - [ ] Remaining UI-flag plugins wired; more Vencord ports
 - [ ] Tray, close-to-tray, start with Windows, single instance, window state, keybinds

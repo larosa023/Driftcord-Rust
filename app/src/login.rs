@@ -114,8 +114,20 @@ impl LoginView {
                 self.error = None;
                 self.stage = Stage::Mfa(m);
             }
-            LoginStep::NeedsCaptcha(_) => {
-                self.error = Some("Discord wants a captcha for this login. Scan the QR code with your phone instead.".into());
+            LoginStep::NeedsCaptcha(captcha) => {
+                self.error = Some("Complete the captcha in the window that opened.".into());
+                self.busy = true;
+                let this = cx.entity().downgrade();
+                crate::captcha::solve(cx, captcha, move |answer, cx| {
+                    let _ = this.update(cx, |this, cx| match answer {
+                        Some(a) => this.retry_with_captcha(a, cx),
+                        None => {
+                            this.busy = false;
+                            this.error = Some("Captcha wasn't completed. Try again, or scan the QR code with your phone.".into());
+                            cx.notify();
+                        }
+                    });
+                });
             }
             LoginStep::VerifyNewLocation => {
                 self.error = Some("Discord emailed you to confirm this new login location. Approve it, then log in again.".into());
@@ -142,6 +154,20 @@ impl LoginView {
         let rest = self.rest.clone();
         cx.spawn(async move |this, cx| {
             let step = runtime::spawn(async move { auth::login_password(&rest, &login, &password, None).await }).await;
+            let _ = this.update(cx, |this, cx| this.handle_step(step, cx));
+        })
+        .detach();
+    }
+
+    fn retry_with_captcha(&mut self, answer: auth::CaptchaAnswer, cx: &mut Context<Self>) {
+        let login = self.email.read(cx).text();
+        let password = self.password.read(cx).text();
+        let rest = self.rest.clone();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let step = runtime::spawn(async move { auth::login_password(&rest, &login, &password, Some(answer)).await }).await;
             let _ = this.update(cx, |this, cx| this.handle_step(step, cx));
         })
         .detach();

@@ -28,13 +28,17 @@ jobs:
       - name: Package
         shell: bash
         run: |
+          command -v makensis || choco install nsis -y --no-progress
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          makensis -DVERSION=${{ inputs.version }} installer/driftcord.nsi
           cp target/release/Driftcord.exe Driftcord.exe
           sha256sum Driftcord.exe > Driftcord.exe.sha256
+          sha256sum Driftcord.exe Driftcord-Setup.exe > SHA256SUMS.txt
       - name: Publish
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ inputs.version }}" Driftcord.exe Driftcord.exe.sha256 \
+          gh release create "v${{ inputs.version }}" Driftcord-Setup.exe Driftcord.exe Driftcord.exe.sha256 SHA256SUMS.txt \
             --title "Driftcord-Rust v${{ inputs.version }}" \
-            --notes "Native Rust Discord client for Windows 10/11. Download **Driftcord.exe** and run it; it updates itself. Windows may show a SmartScreen warning because the app isn't code-signed: click **More info → Run anyway**. Not affiliated with Discord. Third-party clients are against Discord's Terms of Service; use at your own risk."
+            --notes "Native Rust Discord client for Windows 10/11. Download **Driftcord-Setup.exe** to install (or Driftcord.exe to run without installing); it updates itself. Windows may show a SmartScreen warning because the app isn't code-signed: click **More info → Run anyway**. Not affiliated with Discord. Third-party clients are against Discord's Terms of Service; use at your own risk."

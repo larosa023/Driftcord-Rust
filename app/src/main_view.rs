@@ -88,6 +88,7 @@ pub struct MainView {
     commands: std::collections::HashMap<Option<Snowflake>, Vec<serde_json::Value>>,
     notice: Option<SharedString>,
     raw: Option<String>,
+    translations: std::collections::HashMap<Snowflake, String>,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -254,6 +255,7 @@ impl MainView {
             commands: Default::default(),
             notice: None,
             raw: None,
+            translations: Default::default(),
             profile: None,
             _voice_ticker: None,
             _tasks: tasks,
@@ -440,12 +442,12 @@ impl MainView {
                 return;
             }
         }
-        let mut out = Outgoing { content: text, reply_to: self.reply_to.take(), reply_mention: true };
+        let mut out = Outgoing { content: text, reply_to: self.reply_to.take(), reply_mention: true, silent: false };
         if !self.plugins.before_send(&mut out) {
             return;
         }
         runtime::handle().spawn(async move {
-            let r = rest.send_message(ch, &out.content, out.reply_to).await;
+            let r = rest.send_message_with(ch, &out.content, out.reply_to, out.reply_mention, out.silent).await;
             if let Err(e) = r {
                 tracing::warn!("send failed: {e}");
             }
@@ -458,10 +460,12 @@ impl MainView {
         let caption = self.composer.read(cx).text();
         self.composer.update(cx, |c, cx| c.clear(cx));
         let rest = self.client.rest.clone();
+        let plugins = self.plugins.clone();
         runtime::handle().spawn(async move {
             let mut files = Vec::new();
             for p in paths.into_iter().take(10) {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                let name = plugins.upload_name(&name);
                 match tokio::fs::read(&p).await {
                     Ok(data) => files.push((name, data)),
                     Err(e) => tracing::warn!("can't read {}: {e}", p.display()),
@@ -475,11 +479,54 @@ impl MainView {
         });
     }
 
+    fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        let pairs: Vec<(Snowflake, Snowflake)> = {
+            let s = self.client.store.read();
+            s.channels.values().filter(|c| s.is_unread(c) || s.mentions.contains_key(&c.id)).filter_map(|c| c.last_message_id.map(|m| (c.id, m))).collect()
+        };
+        for (c, m) in &pairs {
+            self.client.store.mark_read(*c, *m);
+        }
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            for chunk in pairs.chunks(100) {
+                let _ = rest.bulk_ack(chunk).await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn translate(&mut self, msg: Snowflake, text: String, cx: &mut Context<Self>) {
+        if self.translations.remove(&msg).is_some() {
+            cx.notify();
+            return;
+        }
+        self.translations.insert(msg, "Translating…".into());
+        let http = self.client.rest.http().clone();
+        cx.spawn(async move |this, cx| {
+            let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={}", url_encode(&text));
+            let r = runtime::spawn(async move {
+                let v: serde_json::Value = http.get(url).send().await.ok()?.json().await.ok()?;
+                let out: String = v[0].as_array()?.iter().filter_map(|p| p[0].as_str()).collect();
+                let lang = v[2].as_str().unwrap_or("?").to_string();
+                Some(format!("{out}  (from {lang})"))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.translations.insert(msg, r.unwrap_or_else(|| "Couldn't translate this message.".into()));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn upload_bytes(&mut self, name: String, data: Vec<u8>, cx: &mut Context<Self>) {
         let Some(ch) = self.channel else { return };
         let caption = self.composer.read(cx).text();
         self.composer.update(cx, |c, cx| c.clear(cx));
         let rest = self.client.rest.clone();
+        let name = self.plugins.upload_name(&name);
         runtime::handle().spawn(async move {
             if let Err(e) = rest.send_files(ch, &caption, vec![(name, data)]).await {
                 tracing::warn!("upload failed: {e}");
@@ -2279,6 +2326,21 @@ impl MainView {
                 rail_item("home", home_icon, home_selected, false, dm_mentions, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.select_guild(None, cx))),
             )
+            .when(self.plugins.is_enabled("ReadAllNotificationsButton"), |d| {
+                d.child(
+                    div()
+                        .id("read-all")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(c(t.muted))
+                        .hover(|d| d.bg(c(t.hover)))
+                        .child("Read all")
+                        .on_click(cx.listener(|this, _, _, cx| this.mark_all_read(cx))),
+                )
+            })
             .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(c(t.border)))
             .children(guilds)
     }
@@ -2800,6 +2862,24 @@ impl MainView {
                     cx.notify();
                 }))
         });
+        let translate_btn = self.plugins.is_enabled("Translate").then(|| {
+            let content = msg.content.clone();
+            div()
+                .id(("tr", msg.id.0))
+                .invisible()
+                .group_hover("msg-row", |s| s.visible())
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(c(t.muted))
+                .bg(c(t.surface))
+                .child("🌐")
+                .on_click(cx.listener(move |this, _, _, cx| this.translate(msg_id, content.clone(), cx)))
+        });
+        if let Some(tr) = self.translations.get(&msg.id) {
+            body = body.child(div().text_sm().italic().text_color(c(t.muted)).child(tr.clone()));
+        }
         let gutter: AnyElement = if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
@@ -2824,7 +2904,7 @@ impl MainView {
             .hover(|d| d.bg(c(t.hover)))
             .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
             .group("msg-row")
-            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().flex().gap_1().children(raw_btn).child(react_btn)))
+            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().flex().gap_1().children(translate_btn).children(raw_btn).child(react_btn)))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 if ev.click_count() == 2 {
                     if mine && click_actions {
@@ -2853,6 +2933,14 @@ impl MainView {
             .unwrap_or_default();
         let topic = chan.and_then(|c| c.topic.clone()).unwrap_or_default();
         let is_dm = chan.is_some_and(|c| c.kind.is_dm());
+        let typing_avatars: Vec<String> = if self.plugins.is_enabled("TypingTweaks") {
+            self.channel
+                .and_then(|ch| s.typing.get(&ch))
+                .map(|v| v.iter().filter(|(u, _)| Some(*u) != s.me.as_ref().map(|m| m.id)).filter_map(|(u, _)| s.users.get(u).map(|u| u.avatar_url(32))).collect())
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         let typing: Vec<String> = self
             .channel
             .and_then(|ch| s.typing.get(&ch))
@@ -2991,8 +3079,12 @@ impl MainView {
                     .child(
                         div()
                             .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_xs()
                             .text_color(c(t.muted))
+                            .when(!typing.is_empty(), |d| d.children(typing_avatars.into_iter().take(3).map(|u| ui::avatar(u, 14.))))
                             .child(match typing.len() {
                                 0 => String::new(),
                                 1 => format!("{} is typing…", typing[0]),

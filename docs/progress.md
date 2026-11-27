@@ -31,8 +31,8 @@ The single public release is cut when every box is checked.
 - [x] Polls (results and voting), mute servers and channels (dimmed, no notifications)
 - [x] Voice extras: noise suppression (RNNoise), push-to-talk, input sensitivity, per-user volume (VolumeBooster raises the cap)
 - [x] Camera in calls with a call grid showing everyone's video; Go Live audio leaves out Driftcord's own sound (Windows process loopback)
-- [ ] Remaining UI-flag plugins wired; more Vencord ports
+- [x] More Vencord ports: SendTimestamps, AnonymiseFileNames, SilentMessageToggle, ReadAllNotificationsButton, TypingTweaks, Translate; every listed plugin works
 - [x] Tray icon, close-to-tray, open on startup (minimized), single instance
 - [x] Remember window size/position, global mute/deafen shortcuts
-- [ ] Installer + Hangar integration
+- [x] Installer (per-user NSIS setup with Start menu entry and uninstaller), app icon, Hangar-ready (--quit, --uninstall, SHA256SUMS.txt; see docs/hangar.md)
 - [ ] Real-account test pass by Anthony (login, chat, calls, streaming)

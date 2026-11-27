@@ -137,6 +137,19 @@ impl Render for Root {
 }
 
 fn main() {
+    // Hangar / installer commands.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--quit") {
+        desktop::quit_other_instances();
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        desktop::quit_other_instances();
+        let _ = desktop::set_start_with_windows(false);
+        desktop::remove_uninstall_entry();
+        dc_core::auth::forget_token();
+        return;
+    }
     // One copy at a time: a second launch just brings the first to the front.
     let instance = single_instance::SingleInstance::new("driftcord-rust-instance").ok();
     if instance.as_ref().is_some_and(|i| !i.is_single()) {

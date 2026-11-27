@@ -30,6 +30,13 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - name: Build release exe
         run: cargo build --release -p driftcord
+      - name: Installer
+        shell: bash
+        run: |
+          command -v makensis || choco install nsis -y --no-progress
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          makensis -DVERSION=$v installer/driftcord.nsi
       - name: Checksum
         shell: bash
         run: |
@@ -41,4 +48,5 @@ jobs:
           path: |
             Driftcord.exe
             Driftcord.exe.sha256
+            Driftcord-Setup.exe
           retention-days: 14

@@ -19,6 +19,12 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         Arc::new(MessageLogger::default()),
         Arc::new(NoBlockedMessages),
         Arc::new(VolumeBooster),
+        Arc::new(SendTimestamps),
+        Arc::new(AnonymiseFileNames),
+        Arc::new(SilentMessageToggle),
+        Arc::new(UiFlag(meta("ReadAllNotificationsButton", "Read All Notifications Button", "Adds a button above the server list that marks everything as read.", Category::Utility, false))),
+        Arc::new(UiFlag(meta("TypingTweaks", "Typing Tweaks", "Shows the avatars of who's typing.", Category::Appearance, false))),
+        Arc::new(UiFlag(meta("Translate", "Translate", "Adds a translate button to messages (Google Translate).", Category::Utility, false))),
         Arc::new(UiFlag(meta("MessageClickActions", "Message Click Actions", "Double-click your own message to edit it, hold Backspace and click to delete.", Category::Chat, true))),
         Arc::new(UiFlag(meta("ShowHiddenChannels", "Show Hidden Channels", "List channels you can't view (greyed out) so you know they exist.", Category::Utility, false))),
         Arc::new(UiFlag(meta("PlatformIndicators", "Platform Indicators", "Show whether people are on desktop, web or mobile.", Category::Appearance, false))),
@@ -283,6 +289,70 @@ impl Plugin for VolumeBooster {
     }
 }
 
+// ── SendTimestamps ──────────────────────────────────────────────────────────
+
+pub struct SendTimestamps;
+
+/// Turn `[3:30pm]` / `[15:30]` into Discord timestamps (today, local time).
+pub fn convert_timestamps(text: &str) -> String {
+    use chrono::{Local, NaiveTime, TimeZone};
+    let re = regex::Regex::new(r"(?i)\[(\d{1,2}):(\d{2})\s*(am|pm)?\]").unwrap();
+    re.replace_all(text, |c: &regex::Captures| {
+        let mut h: u32 = c[1].parse().unwrap_or(0);
+        let m: u32 = c[2].parse().unwrap_or(0);
+        match c.get(3).map(|x| x.as_str().to_ascii_lowercase()) {
+            Some(ref p) if p == "pm" && h < 12 => h += 12,
+            Some(ref p) if p == "am" && h == 12 => h = 0,
+            _ => {}
+        }
+        let Some(t) = NaiveTime::from_hms_opt(h, m, 0) else { return c[0].to_string() };
+        let today = Local::now().date_naive().and_time(t);
+        match Local.from_local_datetime(&today).single() {
+            Some(dt) => format!("<t:{}:t>", dt.timestamp()),
+            None => c[0].to_string(),
+        }
+    })
+    .into_owned()
+}
+
+impl Plugin for SendTimestamps {
+    fn meta(&self) -> Meta {
+        meta("SendTimestamps", "Send Timestamps", "Type [3:30pm] to send a time everyone sees in their own time zone.", Category::Chat, false)
+    }
+    fn on_send(&self, msg: &mut Outgoing) -> bool {
+        msg.content = convert_timestamps(&msg.content);
+        true
+    }
+}
+
+// ── AnonymiseFileNames ──────────────────────────────────────────────────────
+
+pub struct AnonymiseFileNames;
+impl Plugin for AnonymiseFileNames {
+    fn meta(&self) -> Meta {
+        meta("AnonymiseFileNames", "Anonymise File Names", "Uploads get random file names (keeps the extension).", Category::Privacy, false)
+    }
+    fn upload_name(&self, name: &str) -> Option<String> {
+        use rand::Rng;
+        let ext = name.rsplit_once('.').map(|(_, e)| format!(".{e}")).unwrap_or_default();
+        let id: String = rand::thread_rng().sample_iter(&rand::distributions::Alphanumeric).take(8).map(char::from).collect();
+        Some(format!("{id}{ext}"))
+    }
+}
+
+// ── SilentMessageToggle ─────────────────────────────────────────────────────
+
+pub struct SilentMessageToggle;
+impl Plugin for SilentMessageToggle {
+    fn meta(&self) -> Meta {
+        meta("SilentMessageToggle", "Silent Messages", "Sends your messages as @silent so they don't push notifications.", Category::Chat, false)
+    }
+    fn on_send(&self, msg: &mut Outgoing) -> bool {
+        msg.silent = true;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +367,15 @@ mod tests {
         let mut m = Outgoing { content: "look https://a.com/x?utm_campaign=q ok".into(), ..Default::default() };
         ClearUrls.on_send(&mut m);
         assert_eq!(m.content, "look https://a.com/x ok");
+    }
+
+    #[test]
+    fn timestamps_and_file_names() {
+        let out = convert_timestamps("meet at [3:30pm] ok");
+        assert!(out.starts_with("meet at <t:") && out.ends_with(":t> ok"), "{out}");
+        assert_eq!(convert_timestamps("[99:99]"), "[99:99]");
+        let n = AnonymiseFileNames.upload_name("secret photo.png").unwrap();
+        assert!(n.ends_with(".png") && n.len() == 12);
     }
 
     #[test]

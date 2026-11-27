@@ -198,6 +198,29 @@ pub fn focus_existing() {
     }
 }
 
+/// Close every other running Driftcord (used by `--quit` from Hangar/installers).
+pub fn quit_other_instances() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let me = std::process::id();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "Driftcord.exe", "/F", "/FI", &format!("PID ne {me}")])
+            .creation_flags(0x0800_0000) // no console window
+            .status();
+    }
+}
+
+/// Remove the "Apps & features" entry the installer created.
+pub fn remove_uninstall_entry() {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        let _ = winreg::RegKey::predef(HKEY_CURRENT_USER)
+            .delete_subkey_all(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Driftcord-Rust");
+    }
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Add or remove Driftcord from Windows startup (starts minimized to the tray).

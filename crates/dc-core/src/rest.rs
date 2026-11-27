@@ -218,14 +218,27 @@ impl Rest {
     }
 
     pub async fn send_message(&self, channel: Snowflake, content: &str, reply_to: Option<Snowflake>) -> Result<Message, RestError> {
+        self.send_message_with(channel, content, reply_to, true, false).await
+    }
+
+    /// `ping_reply`: mention the replied-to author. `silent`: @silent (no push).
+    pub async fn send_message_with(
+        &self,
+        channel: Snowflake,
+        content: &str,
+        reply_to: Option<Snowflake>,
+        ping_reply: bool,
+        silent: bool,
+    ) -> Result<Message, RestError> {
         let mut body = json!({
             "content": content,
             "nonce": nonce(),
             "tts": false,
-            "flags": 0,
+            "flags": if silent { 1 << 12 } else { 0 },
         });
         if let Some(r) = reply_to {
             body["message_reference"] = json!({ "message_id": r, "channel_id": channel });
+            body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": ping_reply });
         }
         self.post_json(&format!("/channels/{channel}/messages"), &body).await
     }
@@ -285,6 +298,13 @@ impl Rest {
     }
 
     /// Mark a message as read.
+    /// Mark many channels read at once.
+    pub async fn bulk_ack(&self, pairs: &[(Snowflake, Snowflake)]) -> Result<(), RestError> {
+        let read_states: Vec<Value> = pairs.iter().map(|(c, m)| json!({ "channel_id": c, "message_id": m, "read_state_type": 0 })).collect();
+        self.send(Method::POST, "/read-states/ack-bulk", |b| b.json(&json!({ "read_states": read_states }))).await?;
+        Ok(())
+    }
+
     pub async fn ack(&self, channel: Snowflake, message: Snowflake) -> Result<(), RestError> {
         self.send(Method::POST, &format!("/channels/{channel}/messages/{message}/ack"), |b| {
             b.json(&json!({ "token": null }))

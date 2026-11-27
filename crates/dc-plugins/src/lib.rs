@@ -40,6 +40,8 @@ pub struct Outgoing {
     pub reply_to: Option<dc_core::Snowflake>,
     /// Ping the author of the message being replied to.
     pub reply_mention: bool,
+    /// Send as @silent (no push notifications).
+    pub silent: bool,
 }
 
 /// Extra rendering hints plugins attach to a message.
@@ -68,6 +70,11 @@ pub trait Plugin: Send + Sync {
         true
     }
     fn decorate(&self, _msg: &dc_core::Message, _ctx: &EventCtx, _out: &mut Decorations) {}
+    /// Rename an uploaded file before sending.
+    fn upload_name(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
     /// Max per-user volume in percent (voice plugins raise it).
     fn max_user_volume(&self) -> Option<u32> {
         None
@@ -182,6 +189,10 @@ impl Registry {
             p.decorate(msg, &ctx, &mut d);
         }
         d
+    }
+
+    pub fn upload_name(&self, name: &str) -> String {
+        self.active().find_map(|p| p.upload_name(name)).unwrap_or_else(|| name.to_string())
     }
 
     pub fn max_user_volume(&self) -> u32 {

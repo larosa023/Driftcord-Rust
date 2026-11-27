@@ -87,3 +87,56 @@ mod tests {
         assert_eq!(super::initials("home"), "h");
     }
 }
+
+/// Small dark label shown when hovering a button.
+pub struct Tooltip(pub SharedString);
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(c(t.rail))
+            .border_1()
+            .border_color(c(t.border))
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(t.header))
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut gpui::Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
+}
+
+/// A square icon button with hover highlight and tooltip.
+/// `active` tints it (e.g. red when muted).
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: crate::icons::Icon,
+    tip: impl Into<SharedString>,
+    active: Option<dc_themes::Color>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    let color = active.unwrap_or(t.muted);
+    let hover_text = active.unwrap_or(t.header);
+    div()
+        .id(id)
+        .size(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(c(color))
+        .hover(move |d| d.bg(c(t.hover)).text_color(c(hover_text)))
+        .child(gpui::svg().path(icon.path()).size(px(20.)).text_color(c(color)))
+        .tooltip(tooltip(tip))
+}

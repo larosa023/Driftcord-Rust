@@ -313,6 +313,12 @@ impl Rest {
         Ok(())
     }
 
+    pub async fn set_pinned(&self, channel: Snowflake, message: Snowflake, pinned: bool) -> Result<(), RestError> {
+        let m = if pinned { Method::PUT } else { Method::DELETE };
+        self.send(m, &format!("/channels/{channel}/pins/{message}"), |b| b).await?;
+        Ok(())
+    }
+
     pub async fn pins(&self, channel: Snowflake) -> Result<Vec<Message>, RestError> {
         self.get(&format!("/channels/{channel}/pins")).await
     }

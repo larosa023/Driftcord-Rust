@@ -2147,6 +2147,7 @@ dependencies = [
  "tracing",
  "tray-icon",
  "unicode-segmentation",
+ "usvg",
  "windows 0.62.2",
  "winreg",
  "winresource",

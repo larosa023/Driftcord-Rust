@@ -31,6 +31,7 @@ actions!(
         Submit,
         Newline,
         Complete,
+        ArrowUp,
     ]
 );
 
@@ -613,6 +614,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::complete))
+            .on_action(cx.listener(Self::arrow_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -638,6 +640,10 @@ impl EventEmitter<Submitted> for TextInput {}
 /// An image was pasted: (file name, bytes).
 pub struct PastedImage(pub String, pub Vec<u8>);
 impl EventEmitter<PastedImage> for TextInput {}
+
+/// Up arrow pressed (the chat uses it to edit your last message when empty).
+pub struct UpPressed;
+impl EventEmitter<UpPressed> for TextInput {}
 
 /// Tab pressed (accept the first autocomplete suggestion).
 pub struct Completed;
@@ -665,6 +671,14 @@ impl TextInput {
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
+    }
+
+    fn arrow_up(&mut self, _: &ArrowUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            cx.emit(UpPressed);
+        } else {
+            self.move_to(0, cx);
+        }
     }
 
     fn complete(&mut self, _: &Complete, _: &mut Window, cx: &mut Context<Self>) {
@@ -751,5 +765,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("shift-enter", Newline, ctx),
         KeyBinding::new("tab", Complete, ctx),
+        KeyBinding::new("up", ArrowUp, ctx),
     ]);
 }

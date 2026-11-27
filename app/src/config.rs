@@ -50,6 +50,8 @@ pub struct Settings {
     #[serde(default)]
     pub camera: usize,
     #[serde(default)]
+    pub developer_mode: bool,
+    #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
     pub output_device: Option<String>,

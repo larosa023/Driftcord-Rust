@@ -1,10 +1,40 @@
 //! The logged-in window: server rail, channel list, chat, and settings.
 
 use crate::format;
-use crate::input::{Completed, PastedImage, Submitted, TextInput};
+use crate::input::{Completed, PastedImage, Submitted, TextInput, UpPressed};
+use std::rc::Rc;
+
+gpui::actions!(main_view, [CloseOverlay, QuickSwitch, PrevChannel, NextChannel, OpenSettings]);
+
+pub fn bind_keys(cx: &mut gpui::App) {
+    let ctx = Some("MainView");
+    cx.bind_keys([
+        gpui::KeyBinding::new("escape", CloseOverlay, ctx),
+        gpui::KeyBinding::new("ctrl-k", QuickSwitch, ctx),
+        gpui::KeyBinding::new("alt-up", PrevChannel, ctx),
+        gpui::KeyBinding::new("alt-down", NextChannel, ctx),
+        gpui::KeyBinding::new("ctrl-,", OpenSettings, ctx),
+    ]);
+}
+
+type MenuAction = Rc<dyn Fn(&mut MainView, &mut Window, &mut Context<MainView>)>;
+
+/// One entry in a right-click menu.
+#[derive(Clone)]
+struct MenuItem {
+    label: SharedString,
+    icon: Option<Icon>,
+    danger: bool,
+    action: MenuAction,
+}
+
+fn item(label: impl Into<SharedString>, icon: Option<Icon>, action: impl Fn(&mut MainView, &mut Window, &mut Context<MainView>) + 'static) -> MenuItem {
+    MenuItem { label: label.into(), icon, danger: false, action: Rc::new(action) }
+}
 use crate::runtime;
 use crate::settings_view::SettingsView;
 use crate::theme::{c, ca, tokens};
+use crate::icons::{self, Icon};
 use crate::ui;
 use dc_core::store::Change;
 use dc_core::{ChannelKind, Client, ClientNotice, Message, Snowflake};
@@ -89,6 +119,13 @@ pub struct MainView {
     notice: Option<SharedString>,
     raw: Option<String>,
     translations: std::collections::HashMap<Snowflake, String>,
+    /// Last-read message when the channel was opened (draws the NEW line).
+    unread_marker: Option<Snowflake>,
+    /// Open right-click menu: where, and its items.
+    menu: Option<(gpui::Point<gpui::Pixels>, Vec<MenuItem>)>,
+    switcher: Option<Entity<TextInput>>,
+    /// Scrolled up away from the newest messages.
+    scrolled_up: bool,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -111,6 +148,7 @@ impl MainView {
         let subs = vec![
             cx.subscribe(&search, |this, _, _: &Submitted, cx| this.run_search(cx)),
             cx.subscribe(&composer, |this, _, _: &Completed, cx| this.accept_suggestion(0, cx)),
+            cx.subscribe_in(&composer, window, |this, _, _: &UpPressed, window, cx| this.edit_last(window, cx)),
             cx.subscribe(&composer, |this, _, ev: &PastedImage, cx| this.upload_bytes(ev.0.clone(), ev.1.clone(), cx)),
             cx.subscribe(&gif_search, |this, _, _: &Submitted, cx| this.load_gifs(cx)),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -136,9 +174,16 @@ impl MainView {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.));
         let weak = cx.entity().downgrade();
         list.set_scroll_handler(move |ev, _window, cx| {
-            if ev.visible_range.start == 0 && ev.count > 0 {
-                let _ = weak.update(cx, |this, cx| this.load_older(cx));
-            }
+            let _ = weak.update(cx, |this, cx| {
+                if ev.visible_range.start == 0 && ev.count > 0 {
+                    this.load_older(cx);
+                }
+                let up = ev.visible_range.end + 2 < ev.count;
+                if up != this.scrolled_up {
+                    this.scrolled_up = up;
+                    cx.notify();
+                }
+            });
         });
 
         let mut tasks = Vec::new();
@@ -256,6 +301,10 @@ impl MainView {
             notice: None,
             raw: None,
             translations: Default::default(),
+            unread_marker: None,
+            menu: None,
+            switcher: None,
+            scrolled_up: false,
             profile: None,
             _voice_ticker: None,
             _tasks: tasks,
@@ -317,6 +366,11 @@ impl MainView {
 
     fn select_channel(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
         self.channel = Some(ch);
+        self.scrolled_up = false;
+        self.unread_marker = {
+            let s = self.client.store.read();
+            s.channels.get(&ch).filter(|c| s.is_unread(c)).and_then(|_| s.read_states.get(&ch).copied())
+        };
         if let Some(g) = self.guild {
             self.client.gateway.subscribe_members(&g.to_string(), &ch.to_string());
         }
@@ -588,6 +642,354 @@ impl MainView {
             }
         })
         .detach();
+    }
+
+    // ── Menus, shortcuts, message actions ───────────────────────────────────
+
+    fn dev_mode(&self) -> bool {
+        crate::config::Settings::load().developer_mode
+    }
+
+    fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, items: Vec<MenuItem>, cx: &mut Context<Self>) {
+        self.menu = Some((at, items));
+        cx.notify();
+    }
+
+    fn message_menu(&self, msg: &Message) -> Vec<MenuItem> {
+        let me = self.client.store.read().me.as_ref().map(|u| u.id);
+        let mine = me == Some(msg.author.id);
+        let (ch, id) = (msg.channel_id, msg.id);
+        let guild = msg.guild_id.or(self.guild);
+        let content = msg.content.clone();
+        let pinned = msg.pinned;
+        let mut items = vec![
+            item("Add Reaction", Some(Icon::smile), move |this, _, cx| {
+                this.emoji_for = Some(Some(id));
+                cx.notify();
+            }),
+            item("Reply", Some(Icon::reply), move |this, window, cx| {
+                this.reply_to = Some(id);
+                window.focus(&this.composer.read(cx).focus_handle(cx));
+                cx.notify();
+            }),
+        ];
+        if mine {
+            let m = msg.clone();
+            items.push(item("Edit Message", Some(Icon::edit), move |this, window, cx| this.start_edit(&m, window, cx)));
+        }
+        items.push(item(if pinned { "Unpin Message" } else { "Pin Message" }, Some(Icon::pin), move |this, _, _| {
+            let rest = this.client.rest.clone();
+            runtime::handle().spawn(async move {
+                let _ = rest.set_pinned(ch, id, !pinned).await;
+            });
+        }));
+        let text = content.clone();
+        items.push(item("Copy Text", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))));
+        let link = format!("https://discord.com/channels/{}/{ch}/{id}", guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into()));
+        items.push(item("Copy Message Link", Some(Icon::link), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))));
+        if self.plugins.is_enabled("Translate") {
+            let text = content.clone();
+            items.push(item("Translate", Some(Icon::globe), move |this, _, cx| this.translate(id, text.clone(), cx)));
+        }
+        if self.plugins.is_enabled("ViewRaw") {
+            let text = content.clone();
+            items.push(item("View Raw", Some(Icon::code), move |this, _, cx| {
+                this.raw = Some(text.clone());
+                cx.notify();
+            }));
+        }
+        if self.dev_mode() {
+            items.push(item("Copy Message ID", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.to_string()))));
+        }
+        if mine {
+            let mut del = item("Delete Message", Some(Icon::trash), move |this, _, _| {
+                let rest = this.client.rest.clone();
+                runtime::handle().spawn(async move {
+                    let _ = rest.delete_message(ch, id).await;
+                });
+            });
+            del.danger = true;
+            items.push(del);
+        }
+        items
+    }
+
+    fn channel_menu(&self, ch: Snowflake) -> Vec<MenuItem> {
+        let (guild, muted, last) = {
+            let s = self.client.store.read();
+            let c = s.channels.get(&ch);
+            (c.and_then(|c| c.guild_id), c.is_some_and(|c| s.is_muted(c)), c.and_then(|c| c.last_message_id))
+        };
+        let mut items = vec![item("Mark As Read", Some(Icon::check), move |this, _, cx| {
+            if let Some(m) = last {
+                this.client.store.mark_read(ch, m);
+                let rest = this.client.rest.clone();
+                runtime::handle().spawn(async move {
+                    let _ = rest.ack(ch, m).await;
+                });
+            }
+            cx.notify();
+        })];
+        if let Some(g) = guild {
+            items.push(item(if muted { "Unmute Channel" } else { "Mute Channel" }, Some(if muted { Icon::bell } else { Icon::bell_off }), move |this, _, _| this.toggle_mute(g, Some(ch))));
+        }
+        let link = format!("https://discord.com/channels/{}/{ch}", guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into()));
+        items.push(item("Copy Link", Some(Icon::link), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()))));
+        if self.dev_mode() {
+            items.push(item("Copy Channel ID", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(ch.to_string()))));
+        }
+        items
+    }
+
+    fn guild_menu(&self, g: Snowflake) -> Vec<MenuItem> {
+        let muted = self.client.store.read().muted_guilds.contains(&g);
+        let mut items = vec![
+            item("Mark As Read", Some(Icon::check), move |this, _, cx| {
+                let pairs: Vec<(Snowflake, Snowflake)> = {
+                    let s = this.client.store.read();
+                    s.channels.values().filter(|c| c.guild_id == Some(g) && s.is_unread(c)).filter_map(|c| c.last_message_id.map(|m| (c.id, m))).collect()
+                };
+                for (c, m) in &pairs {
+                    this.client.store.mark_read(*c, *m);
+                }
+                let rest = this.client.rest.clone();
+                runtime::handle().spawn(async move {
+                    for chunk in pairs.chunks(100) {
+                        let _ = rest.bulk_ack(chunk).await;
+                    }
+                });
+                cx.notify();
+            }),
+            item(if muted { "Unmute Server" } else { "Mute Server" }, Some(if muted { Icon::bell } else { Icon::bell_off }), move |this, _, _| this.toggle_mute(g, None)),
+        ];
+        if self.dev_mode() {
+            items.push(item("Copy Server ID", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(g.to_string()))));
+        }
+        items
+    }
+
+    fn user_menu(&self, user: Snowflake) -> Vec<MenuItem> {
+        let name = self.client.store.read().users.get(&user).map(|u| u.username.clone()).unwrap_or_default();
+        let mut items = vec![
+            item("Profile", Some(Icon::users), move |this, _, cx| this.open_profile(user, cx)),
+            item("Message", Some(Icon::message), move |this, _, cx| this.message_user(user, cx)),
+            item("Copy Username", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()))),
+        ];
+        if self.dev_mode() {
+            items.push(item("Copy User ID", Some(Icon::copy), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(user.to_string()))));
+        }
+        items
+    }
+
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let (at, items) = self.menu.clone()?;
+        let rows = items.into_iter().enumerate().map(|(i, it)| {
+            let color = if it.danger { t.danger } else { t.text };
+            let action = it.action.clone();
+            div()
+                .id(("menu", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .px_2()
+                .py(px(6.))
+                .rounded_sm()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(c(color))
+                .hover(move |d| d.bg(c(if it.danger { t.danger } else { t.accent })).text_color(gpui::white()))
+                .child(it.label.clone())
+                .children(it.icon.map(|i| icons::icon(i, 16., c(color))))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .size_full()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .child(gpui::deferred(
+                    gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .id("menu-panel")
+                            .w(px(220.))
+                            .p_1()
+                            .rounded_md()
+                            .bg(c(t.rail))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .shadow_lg()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(rows),
+                    ),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let me = self.client.store.read().me.as_ref().map(|u| u.id);
+        let last = self.client.store.read().messages.get(&ch).and_then(|l| l.iter().rev().find(|m| Some(m.author.id) == me).cloned());
+        if let Some(m) = last {
+            self.start_edit(&m, window, cx);
+        }
+    }
+
+    fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some()
+            || self.switcher.take().is_some()
+            || self.emoji_for.take().is_some()
+            || self.gifs.take().is_some()
+            || self.viewer.take().is_some()
+            || self.raw.take().is_some()
+            || self.profile.take().is_some()
+            || self.picker.take().is_some()
+        {
+        } else if self.stickers_open {
+            self.stickers_open = false;
+        } else if self.editing.take().is_some() {
+            self.composer.update(cx, |c, cx| c.clear(cx));
+        } else if self.reply_to.take().is_some() {
+        } else if self.results.take().is_some() || self.pins.take().is_some() {
+        } else {
+            self.mark_read(cx);
+        }
+        window.focus(&self.composer.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn quick_switch(&mut self, _: &QuickSwitch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let input = cx.new(|cx| TextInput::new(cx, "Where would you like to go?"));
+        self._subs.push(cx.subscribe_in(&input, window, |this, _, _: &Submitted, window, cx| this.switch_to(0, window, cx)));
+        self._subs.push(cx.observe(&input, |_, _, cx| cx.notify()));
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.switcher = Some(input);
+        cx.notify();
+    }
+
+    /// (label, guild, channel)
+    fn switcher_results(&self, cx: &App) -> Vec<(String, Option<Snowflake>, Snowflake)> {
+        let Some(input) = &self.switcher else { return vec![] };
+        let q = input.read(cx).text().to_lowercase();
+        let s = self.client.store.read();
+        let mut out = Vec::new();
+        for ch in s.dms() {
+            let name = ch.name.clone().unwrap_or_else(|| ch.recipient_ids.iter().filter_map(|u| s.users.get(u)).map(|u| u.display_name().to_string()).collect::<Vec<_>>().join(", "));
+            if name.to_lowercase().contains(&q) {
+                out.push((format!("@ {name}"), None, ch.id));
+            }
+        }
+        for g in s.guild_order.iter().filter_map(|g| s.guilds.get(g)) {
+            for ch in s.guild_channels(g.id) {
+                if !matches!(ch.kind, ChannelKind::Text | ChannelKind::Announcement | ChannelKind::Forum) || !s.can_view(ch) {
+                    continue;
+                }
+                let name = ch.name.clone().unwrap_or_default();
+                if name.to_lowercase().contains(&q) {
+                    out.push((format!("# {name}  —  {}", g.name), Some(g.id), ch.id));
+                }
+            }
+        }
+        // Unread first when no query.
+        if q.is_empty() {
+            out.sort_by_key(|(_, _, ch)| !s.channels.get(ch).is_some_and(|c| s.is_unread(c)));
+        }
+        out.truncate(12);
+        out
+    }
+
+    fn switch_to(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, guild, ch)) = self.switcher_results(cx).into_iter().nth(ix) else { return };
+        self.switcher = None;
+        self.guild = guild;
+        self.select_channel(ch, cx);
+        window.focus(&self.composer.read(cx).focus_handle(cx));
+    }
+
+    fn render_switcher(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let input = self.switcher.clone()?;
+        let rows = self.switcher_results(cx).into_iter().enumerate().map(|(i, (label, _, _))| {
+            div()
+                .id(("switch", i))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(i == 0, |d| d.bg(c(t.selected)))
+                .hover(|d| d.bg(c(t.hover)))
+                .text_color(c(t.text))
+                .truncate()
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.switch_to(i, window, cx)))
+        });
+        Some(
+            div()
+                .id("switcher-backdrop")
+                .absolute()
+                .size_full()
+                .flex()
+                .justify_center()
+                .pt(px(120.))
+                .bg(ca(dc_themes::Color(0x000000), 0.6))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switcher = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("switcher")
+                        .w(px(560.))
+                        .h_auto()
+                        .max_h(px(480.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(c(t.surface))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().px_3().py_2().rounded_md().bg(c(t.rail)).text_lg().child(input))
+                        .children(rows)
+                        .child(div().text_xs().text_color(c(t.muted)).child("Enter to jump · Esc to close")),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn step_channel(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let list: Vec<Snowflake> = {
+            let s = self.client.store.read();
+            match self.guild {
+                Some(g) => s.guild_channels(g).into_iter().filter(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement | ChannelKind::Forum) && s.can_view(c)).map(|c| c.id).collect(),
+                None => s.dms().into_iter().map(|c| c.id).collect(),
+            }
+        };
+        if list.is_empty() {
+            return;
+        }
+        let cur = self.channel.and_then(|c| list.iter().position(|x| *x == c)).unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(list.len() as i32) as usize;
+        self.select_channel(list[next], cx);
     }
 
     // ── Composer extras: autocomplete, GIFs, stickers ───────────────────────
@@ -1499,6 +1901,10 @@ impl MainView {
                                     d.child(div().text_xs().child(icons))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_profile(uid, cx)))
+                                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    let items = this.user_menu(uid);
+                                    this.open_menu(ev.position, items, cx);
+                                }))
                                 .into_any_element()
                         }
                     })
@@ -1813,7 +2219,7 @@ impl MainView {
                         .bg(c(t.chat))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.header))
-                        .child(format!("🔊 {name}")),
+.child(div().flex().items_center().gap_2().child(icons::icon(Icon::volume, 20., c(t.muted))).child(name)),
                 )
                 .child(div().id("call-grid").flex_1().overflow_y_scroll().p_4().flex().flex_wrap().gap_3().justify_center().content_center().children(tiles))
                 .into_any_element(),
@@ -2236,30 +2642,12 @@ impl MainView {
                 )
                 .child({
                     let on = v.camera_on;
-                    div()
-                        .id("camera")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(if on { c(t.success) } else { c(t.text) })
-                        .hover(|d| d.bg(c(t.hover)))
-                        .child(if on { "📷 On" } else { "📷" })
+                    ui::icon_button("camera", if on { Icon::video } else { Icon::video_off }, if on { "Turn Off Camera" } else { "Turn On Camera" }, on.then_some(t.success), cx)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx)))
                 })
                 .child({
                     let live = self.going_live.is_some();
-                    div()
-                        .id("go-live")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(if live { c(t.danger) } else { c(t.text) })
-                        .hover(|d| d.bg(c(t.hover)))
-                        .child(if live { "Stop Live" } else { "🖥 Go Live" })
+                    ui::icon_button("go-live", Icon::monitor_up, if live { "Stop Streaming" } else { "Share Your Screen" }, live.then_some(t.danger), cx)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if live {
                                 this.stop_go_live(cx)
@@ -2269,15 +2657,7 @@ impl MainView {
                         }))
                 })
                 .child(
-                    div()
-                        .id("leave-voice")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_color(c(t.danger))
-                        .hover(|d| d.bg(c(t.hover)))
-                        .child("📞✕")
+                    ui::icon_button("leave-voice", Icon::phone_off, "Disconnect", Some(t.danger), cx)
                         .on_click(cx.listener(|this, _, _, cx| this.leave_voice(cx))),
                 )
                 .into_any_element(),
@@ -2305,11 +2685,16 @@ impl MainView {
                     None => div().text_color(c(t.text)).text_sm().child(ui::initials(&g.name)).into_any_element(),
                 };
                 rail_item(("guild", id.0), icon, selected, unread, mentions, cx)
+                    .tooltip(ui::tooltip(g.name.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_guild(Some(id), cx)))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let items = this.guild_menu(id);
+                        this.open_menu(ev.position, items, cx);
+                    }))
                     .into_any_element()
             })
             .collect();
-        let home_icon = div().text_color(c(t.header)).font_weight(FontWeight::BOLD).child("DM").into_any_element();
+        let home_icon = icons::icon(Icon::message, 24., c(if home_selected { t.on_accent } else { t.header })).into_any_element();
         div()
             .id("rail")
             .w(px(72.))
@@ -2377,10 +2762,15 @@ impl MainView {
                     match ch.kind {
                         ChannelKind::Category => div()
                             .pt_4()
+                            .pb_1()
                             .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(c(t.muted))
+                            .child(icons::icon(Icon::chevron_down, 12., c(t.muted)))
                             .child(name.to_uppercase())
                             .into_any_element(),
                         k if k.is_voice() => {
@@ -2426,7 +2816,7 @@ impl MainView {
                             let in_it = self.voice.as_ref().is_some_and(|v| v.channel == id);
                             div()
                                 .child(
-                                    channel_row(("vc", id.0), format!("🔊 {name}"), in_it, false, 0, cx)
+                                    channel_row_icon(("vc", id.0), Some(Icon::volume), name.clone(), in_it, false, 0, cx)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.join_voice(guild, id, cx);
                                             this.channel = Some(id);
@@ -2436,16 +2826,16 @@ impl MainView {
                                 .children(members)
                                 .into_any_element()
                         }
-                        _ if locked => channel_row(("ch", id.0), format!("🔒 {name}"), false, false, 0, cx).opacity(0.5).into_any_element(),
+                        _ if locked => channel_row_icon(("ch", id.0), Some(Icon::lock), name.clone(), false, false, 0, cx).opacity(0.5).into_any_element(),
                         kind => {
                             let selected = self.channel == Some(id);
                             let muted = s.is_muted(ch);
                             let unread = s.is_unread(ch) && !muted;
                             let mentions = s.mentions.get(&id).copied().unwrap_or(0);
                             let icon = match kind {
-                                ChannelKind::Forum | ChannelKind::Media => "💬",
-                                ChannelKind::Announcement => "📢",
-                                _ => "#",
+                                ChannelKind::Forum | ChannelKind::Media => Icon::forum,
+                                ChannelKind::Announcement => Icon::megaphone,
+                                _ => Icon::hash,
                             };
                             // Active threads under text channels (forum posts open in the forum view).
                             let threads: Vec<AnyElement> = if kind == ChannelKind::Forum || kind == ChannelKind::Media {
@@ -2457,7 +2847,7 @@ impl MainView {
                                     .map(|th| {
                                         let tid = th.id;
                                         let tsel = self.channel == Some(tid);
-                                        channel_row(("th", tid.0), format!("↳ {}", th.name.clone().unwrap_or_default()), tsel, s.is_unread(th), 0, cx)
+                                        channel_row_icon(("th", tid.0), Some(Icon::thread), th.name.clone().unwrap_or_default(), tsel, s.is_unread(th), 0, cx)
                                             .pl_6()
                                             .text_sm()
                                             .on_click(cx.listener(move |this, _, _, cx| this.select_channel(tid, cx)))
@@ -2467,8 +2857,12 @@ impl MainView {
                             };
                             div()
                                 .child(
-                                    channel_row(("ch", id.0), format!("{icon} {name}"), selected, unread, mentions, cx)
+                                    channel_row_icon(("ch", id.0), Some(icon), name.clone(), selected, unread, mentions, cx)
                                         .when(muted && !selected, |d| d.opacity(0.5))
+                                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            let items = this.channel_menu(id);
+                                            this.open_menu(ev.position, items, cx);
+                                        }))
                                         .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx))),
                                 )
                                 .children(threads)
@@ -2537,6 +2931,10 @@ impl MainView {
                         })
                         .group("dm-row")
                         .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx)))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            let items = this.channel_menu(id);
+                            this.open_menu(ev.position, items, cx);
+                        }))
                         .into_any_element()
                 })
                 .collect()
@@ -2566,12 +2964,7 @@ impl MainView {
                     .when_some(self.guild, |d, g| {
                         let muted = self.client.store.read().muted_guilds.contains(&g);
                         d.child(
-                            div()
-                                .id("mute-guild")
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(if muted { c(t.danger) } else { c(t.muted) })
-                                .child(if muted { "🔕" } else { "🔔" })
+                            ui::icon_button("mute-guild", if muted { Icon::bell_off } else { Icon::bell }, if muted { "Unmute Server" } else { "Mute Server" }, muted.then_some(t.danger), cx)
                                 .on_click(cx.listener(move |this, _, _, _| this.toggle_mute(g, None))),
                         )
                     }),
@@ -2584,7 +2977,7 @@ impl MainView {
                     .py_2()
                     .when(self.guild.is_none(), |d| {
                         d.child(
-                            channel_row("friends-row", "👋 Friends".into(), self.channel.is_none(), false, 0, cx).on_click(cx.listener(|this, _, _, cx| {
+                            channel_row_icon("friends-row", Some(Icon::users), "Friends".into(), self.channel.is_none(), false, 0, cx).on_click(cx.listener(|this, _, _, cx| {
                                 this.channel = None;
                                 this.list.reset(0);
                                 cx.notify();
@@ -2610,36 +3003,28 @@ impl MainView {
             .bg(c(t.rail.mix(t.sidebar, 0.5)))
             .child(ui::avatar(avatar, 32.))
             .child(div().flex_1().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
-            .child(icon_toggle("mute", if self.self_mute { "🎙✕" } else { "🎙" }, self.self_mute, cx).on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("mute", if self.self_mute { Icon::mic_off } else { Icon::mic }, if self.self_mute { "Unmute" } else { "Mute" }, self.self_mute.then_some(t.danger), cx).on_click(cx.listener(|this, _, _, cx| {
                 let m = !this.self_mute;
                 this.set_mute(m, cx)
             })))
-            .child(icon_toggle("deaf", if self.self_deaf { "🎧✕" } else { "🎧" }, self.self_deaf, cx).on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("deaf", if self.self_deaf { Icon::headphones_off } else { Icon::headphones }, if self.self_deaf { "Undeafen" } else { "Deafen" }, self.self_deaf.then_some(t.danger), cx).on_click(cx.listener(|this, _, _, cx| {
                 let d = !this.self_deaf;
                 this.set_deaf(d, cx)
             })))
-            .child(
-                div()
-                    .id("open-settings")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(c(t.muted))
-                    .hover(|d| d.bg(c(t.hover)))
-                    .child("⚙")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
+            .child(ui::icon_button("open-settings", Icon::settings, "User Settings", None, cx).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))))
     }
 
     fn render_message(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let Some(ch) = self.channel else { return div().into_any_element() };
-        let (msg, grouped, blocks, reply_preview, author_name, author_color) = {
+        let (msg, grouped, blocks, reply_preview, author_name, author_color, new_day, first_unread) = {
             let s = self.client.store.read();
             let Some(list) = s.messages.get(&ch) else { return div().into_any_element() };
             let Some(m) = list.get(ix) else { return div().into_any_element() };
-            let grouped = format::continues(ix.checked_sub(1).and_then(|i| list.get(i)), m);
+            let prev = ix.checked_sub(1).and_then(|i| list.get(i));
+            let new_day = prev.is_none_or(|p| format::day(p.id) != format::day(m.id));
+            let first_unread = self.unread_marker.is_some_and(|mk| prev.is_some_and(|p| p.id <= mk) && m.id > mk);
+            let grouped = format::continues(prev, m) && !new_day && !first_unread;
             let guild = m.guild_id.or_else(|| s.channels.get(&ch).and_then(|c| c.guild_id));
             let resolver = |tok: &str| format::render_token(tok, &s, guild).map(|t| (t, tok.starts_with('@') || tok.starts_with('#')));
             let blocks = crate::markdown::parse(&m.content, &resolver);
@@ -2648,7 +3033,7 @@ impl MainView {
                 format!("↪ {} {}", r.author.display_name(), format::resolve(&short, &s, None))
             });
             let (author_name, author_color) = s.author_style(m);
-            (m.clone(), grouped, blocks, reply, author_name, author_color)
+            (m.clone(), grouped, blocks, reply, author_name, author_color, new_day, first_unread)
         };
         let deco = self.plugins.decorate(&msg);
         if deco.hidden {
@@ -2829,57 +3214,43 @@ impl MainView {
             body = body.child(div().flex().flex_wrap().gap_1().children(reactions));
         }
 
-        let react_btn = div()
-            .id(("addreact", msg.id.0))
-            .invisible()
-            .group_hover("msg-row", |s| s.visible())
-            .px_2()
-            .rounded_md()
-            .cursor_pointer()
-            .text_sm()
-            .text_color(c(t.muted))
-            .bg(c(t.surface))
-            .child("＋😀")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.emoji_for = Some(Some(msg_id));
-                cx.notify();
-            }));
-        let raw_btn = self.plugins.is_enabled("ViewRaw").then(|| {
-            let content = msg.content.clone();
-            div()
-                .id(("raw", msg.id.0))
-                .invisible()
-                .group_hover("msg-row", |s| s.visible())
-                .px_2()
-                .rounded_md()
-                .cursor_pointer()
-                .text_sm()
-                .text_color(c(t.muted))
-                .bg(c(t.surface))
-                .child("{ }")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.raw = Some(content.clone());
-                    cx.notify();
-                }))
-        });
-        let translate_btn = self.plugins.is_enabled("Translate").then(|| {
-            let content = msg.content.clone();
-            div()
-                .id(("tr", msg.id.0))
-                .invisible()
-                .group_hover("msg-row", |s| s.visible())
-                .px_2()
-                .rounded_md()
-                .cursor_pointer()
-                .text_sm()
-                .text_color(c(t.muted))
-                .bg(c(t.surface))
-                .child("🌐")
-                .on_click(cx.listener(move |this, _, _, cx| this.translate(msg_id, content.clone(), cx)))
-        });
         if let Some(tr) = self.translations.get(&msg.id) {
             body = body.child(div().text_sm().italic().text_color(c(t.muted)).child(tr.clone()));
         }
+        let menu_items = self.message_menu(&msg);
+        let msg_for_bar = msg.clone();
+        let toolbar = div()
+            .absolute()
+            .top(px(-14.))
+            .right(px(16.))
+            .invisible()
+            .group_hover("msg-row", |s| s.visible())
+            .flex()
+            .p(px(2.))
+            .rounded_md()
+            .bg(c(t.surface))
+            .border_1()
+            .border_color(c(t.border))
+            .shadow_md()
+            .child(ui::icon_button(("bar-react", msg.id.0), Icon::smile, "Add Reaction", None, cx).on_click(cx.listener(move |this, _, _, cx| {
+                this.emoji_for = Some(Some(msg_id));
+                cx.notify();
+            })))
+            .child(ui::icon_button(("bar-reply", msg.id.0), Icon::reply, "Reply", None, cx).on_click(cx.listener(move |this, _, window, cx| {
+                this.reply_to = Some(msg_id);
+                window.focus(&this.composer.read(cx).focus_handle(cx));
+                cx.notify();
+            })))
+            .when(mine, |d| {
+                d.child(ui::icon_button(("bar-edit", msg.id.0), Icon::edit, "Edit", None, cx).on_click(cx.listener(move |this, _, window, cx| this.start_edit(&msg_for_bar, window, cx))))
+            })
+            .child({
+                let items = menu_items.clone();
+                ui::icon_button(("bar-more", msg.id.0), Icon::more, "More", None, cx).on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_menu(ev.position, items.clone(), cx);
+                }))
+            });
         let gutter: AnyElement = if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
@@ -2893,7 +3264,20 @@ impl MainView {
         };
 
         let _ = window;
-        div()
+        let separator = (new_day || first_unread).then(|| {
+            let color = if first_unread { t.danger } else { t.border };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .mx_4()
+                .mt_4()
+                .child(div().flex_1().h(px(1.)).bg(c(color)))
+                .when(new_day, |d| d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(t.muted)).child(format::day_label(msg.id))))
+                .when(new_day, |d| d.child(div().flex_1().h(px(1.)).bg(c(color))))
+                .when(first_unread, |d| d.child(div().px_1().rounded_sm().bg(c(t.danger)).text_xs().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("NEW")))
+        });
+        let row = div()
             .id(("msg", msg.id.0))
             .flex()
             .flex_col()
@@ -2904,7 +3288,10 @@ impl MainView {
             .hover(|d| d.bg(c(t.hover)))
             .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
             .group("msg-row")
-            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().flex().gap_1().children(translate_btn).children(raw_btn).child(react_btn)))
+            .relative()
+            .child(div().flex().gap_4().child(gutter).child(body))
+            .child(toolbar)
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| this.open_menu(ev.position, menu_items.clone(), cx)))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 if ev.click_count() == 2 {
                     if mine && click_actions {
@@ -2915,7 +3302,8 @@ impl MainView {
                     }
                 }
             }))
-            .into_any_element()
+            ;
+        div().flex().flex_col().children(separator).child(row).into_any_element()
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3008,43 +3396,32 @@ impl MainView {
                     .when_some(self.guild.zip(self.channel), |d, (g, chn)| {
                         let muted = self.client.store.read().channels.get(&chn).is_some_and(|ch| self.client.store.read().is_muted(ch));
                         d.child(
-                            div()
-                                .id("mute-channel")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_color(if muted { c(t.danger) } else { c(t.muted) })
-                                .hover(|d| d.bg(c(t.hover)))
-                                .child(if muted { "🔕" } else { "🔔" })
+                            ui::icon_button("mute-channel", if muted { Icon::bell_off } else { Icon::bell }, if muted { "Unmute Channel" } else { "Mute Channel" }, muted.then_some(t.danger), cx)
                                 .on_click(cx.listener(move |this, _, _, _| this.toggle_mute(g, Some(chn)))),
                         )
                     })
                     .child(
-                        div()
-                            .id("pins")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(if self.pins.is_some() { c(t.header) } else { c(t.muted) })
-                            .hover(|d| d.bg(c(t.hover)))
-                            .child("📌")
+                        ui::icon_button("pins", Icon::pin, "Pinned Messages", self.pins.is_some().then_some(t.header), cx)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_pins(cx))),
                     )
-                    .child(div().w(px(180.)).px_2().py_1().rounded_md().bg(c(t.rail)).text_sm().child(self.search.clone()))
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .rounded_md()
+                            .bg(c(t.rail))
+                            .text_sm()
+                            .child(div().flex_1().child(self.search.clone()))
+                            .child(icons::icon(Icon::search, 16., c(t.muted))),
+                    )
                     .when(!is_dm, |d| {
                         let on = self.show_members;
                         d.child(
-                            div()
-                                .id("toggle-members")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_color(if on { c(t.header) } else { c(t.muted) })
-                                .hover(|d| d.bg(c(t.hover)))
-                                .child("👥")
+                            ui::icon_button("toggle-members", Icon::users, if on { "Hide Member List" } else { "Show Member List" }, on.then_some(t.header), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.show_members = !on;
                                     cx.notify();
@@ -3054,15 +3431,7 @@ impl MainView {
                     .when(is_dm, |d| {
                         let ch = self.channel.unwrap();
                         d.child(
-                            div()
-                                .id("start-call")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_color(c(t.muted))
-                                .hover(|d| d.bg(c(t.hover)))
-                                .child("📞 Call")
+                            ui::icon_button("start-call", Icon::phone, "Start Voice Call", None, cx)
                                 .on_click(cx.listener(move |this, _, _, cx| this.call_dm(ch, cx))),
                         )
                     }),
@@ -3071,7 +3440,45 @@ impl MainView {
             .when_some(self.update_ready.clone(), |d, v| {
                 d.child(banner(&format!("Driftcord {v} is ready. Restart to update."), c(t.success)))
             })
-            .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_message(ix, window, cx))).flex_1().pb_2())
+            .child(
+                div()
+                    .flex_1()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_message(ix, window, cx))).flex_1().pb_2())
+                    .when(self.scrolled_up, |d| {
+                        d.child(
+                            div()
+                                .id("jump-present")
+                                .absolute()
+                                .bottom(px(8.))
+                                .right(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(c(t.accent))
+                                .text_color(c(t.on_accent))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .shadow_md()
+                                .child(icons::icon(Icon::arrow_down, 14., c(t.on_accent)))
+                                .child("Jump to Present")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let n = this.list.item_count();
+                                    if n > 0 {
+                                        this.list.scroll_to_reveal_item(n - 1);
+                                    }
+                                    this.scrolled_up = false;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .px_4()
@@ -3146,43 +3553,14 @@ impl MainView {
                             .py_3()
                             .rounded_lg()
                             .bg(c(t.input))
-                            .child(
-                                div()
-                                    .id("attach")
-                                    .size(px(24.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(c(t.muted))
-                                    .text_color(c(t.input))
-                                    .font_weight(FontWeight::BOLD)
-                                    .cursor_pointer()
-                                    .child("+")
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-                            )
+                            .child(ui::icon_button("attach", Icon::plus_circle, "Upload a File", None, cx).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
                             .child(div().flex_1().child(self.composer.clone()))
                             .child(
-                                div()
-                                    .id("gif-btn")
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(c(t.muted))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c(t.muted))
-                                    .child("GIF")
+                                ui::icon_button("gif-btn", Icon::gif, "GIFs", self.gifs.is_some().then_some(t.header), cx)
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_gifs(cx))),
                             )
                             .child(
-                                div()
-                                    .id("sticker-btn")
-                                    .cursor_pointer()
-                                    .text_lg()
-                                    .child("🗒")
+                                ui::icon_button("sticker-btn", Icon::sticker, "Stickers", self.stickers_open.then_some(t.header), cx)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.gifs = None;
                                         this.stickers_open = !this.stickers_open;
@@ -3190,11 +3568,7 @@ impl MainView {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("emoji-btn")
-                                    .cursor_pointer()
-                                    .text_lg()
-                                    .child("😀")
+                                ui::icon_button("emoji-btn", Icon::smile, "Emoji", self.emoji_for.is_some().then_some(t.header), cx)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.emoji_for = if this.emoji_for.is_some() { None } else { Some(None) };
                                         cx.notify();
@@ -3212,6 +3586,12 @@ impl Render for MainView {
         div()
             .size_full()
             .flex()
+            .key_context("MainView")
+            .on_action(cx.listener(Self::close_overlay))
+            .on_action(cx.listener(Self::quick_switch))
+            .on_action(cx.listener(|this, _: &PrevChannel, _, cx| this.step_channel(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextChannel, _, cx| this.step_channel(1, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .text_color(c(t.text))
             .child(self.render_rail(cx))
             .child(self.render_sidebar(cx))
@@ -3227,6 +3607,8 @@ impl Render for MainView {
             .children(self.render_viewer(cx))
             .children(self.render_raw(cx))
             .children(self.render_profile(cx))
+            .children(self.render_switcher(cx))
+            .children(self.render_menu(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }
 }
@@ -3280,8 +3662,9 @@ fn rail_item(
         .when(mentions > 0, |d| d.child(div().absolute().bottom_0().right(px(10.)).child(mention_pill(mentions, cx))))
 }
 
-fn channel_row(
+fn channel_row_icon(
     id: impl Into<gpui::ElementId>,
+    icon: Option<Icon>,
     label: String,
     selected: bool,
     unread: bool,
@@ -3289,25 +3672,24 @@ fn channel_row(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     let t = tokens(cx);
+    let text = if selected || unread { t.header } else { t.muted };
     div()
         .id(id)
+        .relative()
         .flex()
         .items_center()
+        .gap_2()
         .mx_2()
         .px_2()
-        .py(px(5.))
+        .h(px(32.))
         .rounded_md()
         .cursor_pointer()
         .when(selected, |d| d.bg(c(t.selected)))
-        .hover(|d| d.bg(c(t.hover)))
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_color(if selected || unread { c(t.header) } else { c(t.muted) })
-                .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(label),
-        )
+        .hover(move |d| d.bg(c(t.hover)))
+        // Unread pip on the left edge, like Discord.
+        .when(unread && !selected, |d| d.child(div().absolute().left(px(-8.)).w(px(4.)).h(px(8.)).rounded_r_md().bg(c(t.header))))
+        .children(icon.map(|i| icons::icon(i, 18., c(t.muted))))
+        .child(div().flex_1().truncate().text_color(c(text)).when(unread, |d| d.font_weight(FontWeight::SEMIBOLD)).child(label))
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
 }
 
@@ -3358,19 +3740,6 @@ fn status_dot(status: dc_core::Status, cx: &App) -> impl IntoElement {
         _ => t.muted,
     };
     div().size(px(12.)).rounded_full().border_2().border_color(c(t.sidebar)).bg(c(color))
-}
-
-fn icon_toggle(id: &'static str, label: &'static str, active: bool, cx: &App) -> gpui::Stateful<gpui::Div> {
-    let t = tokens(cx);
-    div()
-        .id(id)
-        .px_1()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(if active { c(t.danger) } else { c(t.muted) })
-        .hover(|d| d.bg(c(t.hover)))
-        .child(label)
 }
 
 fn mention_pill(n: u32, cx: &App) -> impl IntoElement {

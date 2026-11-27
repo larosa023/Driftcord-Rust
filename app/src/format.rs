@@ -80,6 +80,16 @@ pub fn timestamp(id: Snowflake) -> String {
     }
 }
 
+/// Local calendar day of a message.
+pub fn day(id: Snowflake) -> chrono::NaiveDate {
+    DateTime::from_timestamp_millis(id.timestamp_ms() as i64).map(|d| d.with_timezone(&Local).date_naive()).unwrap_or_default()
+}
+
+/// "November 27, 2026"
+pub fn day_label(id: Snowflake) -> String {
+    day(id).format("%B %-d, %Y").to_string()
+}
+
 /// Group consecutive messages from the same author within 7 minutes.
 pub fn continues(prev: Option<&dc_core::Message>, cur: &dc_core::Message) -> bool {
     match prev {

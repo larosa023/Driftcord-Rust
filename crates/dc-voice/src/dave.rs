@@ -203,6 +203,14 @@ impl Dave {
         self.session.as_mut()?.encrypt_opus(frame).ok().map(|c| c.into_owned())
     }
 
+    /// Encrypt an outgoing H.264 access unit (Annex-B).
+    pub fn encrypt_video(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if !self.active() {
+            return Some(frame.to_vec());
+        }
+        self.session.as_mut()?.encrypt(MediaType::VIDEO, davey::Codec::H264, frame).ok().map(|c| c.into_owned())
+    }
+
     /// Decrypt an incoming frame from `user_id`.
     pub fn decrypt(&mut self, user_id: u64, media: MediaType, frame: &[u8]) -> Option<Vec<u8>> {
         if !self.active() {

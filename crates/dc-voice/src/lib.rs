@@ -6,6 +6,8 @@ pub mod connection;
 pub mod dave;
 pub mod gateway;
 pub mod rtp;
+pub mod screen;
+pub mod video;
 
-pub use connection::{connect, Status, VoiceHandle};
+pub use connection::{connect, Media, Status, VoiceHandle};
 pub use gateway::VoiceServer;

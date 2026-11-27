@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 
 pub struct LoggedOut;
 
+/// A Go Live stream we're sending or watching.
+struct StreamConn {
+    key: String,
+    rtc_server_id: Option<String>,
+    handle: Option<dc_voice::VoiceHandle>,
+    /// Sending: what to capture.
+    send: Option<(dc_voice::screen::Source, dc_voice::screen::StreamConfig)>,
+    /// Watching: latest decoded frame.
+    frame: Option<Arc<gpui::RenderImage>>,
+    _frames: Option<Task<()>>,
+}
+
 /// A voice call we're in or joining.
 struct Voice {
     guild: Option<Snowflake>,
@@ -47,6 +59,12 @@ pub struct MainView {
     voice: Option<Voice>,
     self_mute: bool,
     self_deaf: bool,
+    going_live: Option<StreamConn>,
+    watching: Option<StreamConn>,
+    /// Stream key to watch once our voice connection is up.
+    pending_watch: Option<String>,
+    picker: Option<Vec<dc_voice::screen::Source>>,
+    stream_quality: &'static str,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subs: Vec<gpui::Subscription>,
@@ -117,6 +135,9 @@ impl MainView {
                         if name == "VOICE_STATE_UPDATE" || name == "VOICE_SERVER_UPDATE" {
                             this.on_voice_dispatch(&name, &data, cx);
                         }
+                        if name.starts_with("STREAM_") {
+                            this.on_stream_dispatch(&name, &data, cx);
+                        }
                     }
                 });
                 if ok.is_err() {
@@ -168,6 +189,11 @@ impl MainView {
             voice: None,
             self_mute: false,
             self_deaf: false,
+            going_live: None,
+            watching: None,
+            pending_watch: None,
+            picker: None,
+            stream_quality: "720p30",
             _voice_ticker: None,
             _tasks: tasks,
             _subs: subs,
@@ -394,6 +420,8 @@ impl MainView {
     }
 
     fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        self.stop_go_live(cx);
+        self.stop_watching(cx);
         if let Some(v) = self.voice.take() {
             if let Some(h) = v.handle {
                 h.disconnect();
@@ -447,6 +475,9 @@ impl MainView {
                 return;
             }
             v.session_id = d["session_id"].as_str().map(String::from);
+            if let Some(key) = self.pending_watch.take() {
+                self.watch_stream(key, cx);
+            }
             return;
         }
         // VOICE_SERVER_UPDATE
@@ -466,8 +497,307 @@ impl MainView {
         let settings = crate::config::Settings::load();
         let devices = dc_voice::audio::Devices { input: settings.input_device, output: settings.output_device };
         let _g = runtime::handle().enter();
-        v.handle = Some(dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf));
+        v.handle = Some(dc_voice::connect(server, v.channel.0, devices, self.self_mute, self.self_deaf, dc_voice::Media::Call));
         cx.notify();
+    }
+
+    // ── Go Live ─────────────────────────────────────────────────────────────
+
+    fn stream_key(&self, user: Snowflake) -> Option<String> {
+        let v = self.voice.as_ref()?;
+        Some(match v.guild {
+            Some(g) => format!("guild:{g}:{}:{user}", v.channel),
+            None => format!("call:{}:{user}", v.channel),
+        })
+    }
+
+    fn open_picker(&mut self, cx: &mut Context<Self>) {
+        let sources = dc_voice::screen::sources();
+        self.picker = Some(sources);
+        cx.notify();
+    }
+
+    fn start_go_live(&mut self, source: dc_voice::screen::Source, cx: &mut Context<Self>) {
+        self.picker = None;
+        let me = self.client.store.read().me.as_ref().map(|u| u.id);
+        let (Some(me), Some(v)) = (me, self.voice.as_ref()) else { return };
+        let Some(key) = self.stream_key(me) else { return };
+        let config = dc_voice::screen::StreamConfig::preset(self.stream_quality);
+        let (kind, guild) = match v.guild {
+            Some(g) => ("guild", Some(g.to_string())),
+            None => ("call", None),
+        };
+        self.client.gateway.send(dc_core::gateway::GatewayCommand::Raw(serde_json::json!({
+            "op": dc_core::gateway::op::STREAM_CREATE,
+            "d": { "type": kind, "guild_id": guild, "channel_id": v.channel.to_string(), "preferred_region": null }
+        })));
+        self.going_live = Some(StreamConn { key, rtc_server_id: None, handle: None, send: Some((source, config)), frame: None, _frames: None });
+        cx.notify();
+    }
+
+    fn stop_go_live(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.going_live.take() {
+            if let Some(h) = s.handle {
+                h.disconnect();
+            }
+            self.client.gateway.send(dc_core::gateway::GatewayCommand::Raw(serde_json::json!({
+                "op": dc_core::gateway::op::STREAM_DELETE, "d": { "stream_key": s.key }
+            })));
+        }
+        cx.notify();
+    }
+
+    fn watch_user(&mut self, guild: Option<Snowflake>, channel: Snowflake, user: Snowflake, cx: &mut Context<Self>) {
+        let in_channel = self.voice.as_ref().is_some_and(|v| v.channel == channel && v.session_id.is_some());
+        if !in_channel {
+            self.join_voice(guild, channel, cx);
+        }
+        let key = match guild {
+            Some(g) => format!("guild:{g}:{channel}:{user}"),
+            None => format!("call:{channel}:{user}"),
+        };
+        if in_channel {
+            self.watch_stream(key, cx);
+        } else {
+            self.pending_watch = Some(key);
+        }
+    }
+
+    fn watch_stream(&mut self, key: String, cx: &mut Context<Self>) {
+        self.stop_watching(cx);
+        self.client.gateway.send(dc_core::gateway::GatewayCommand::Raw(serde_json::json!({
+            "op": dc_core::gateway::op::STREAM_WATCH, "d": { "stream_key": key }
+        })));
+        self.watching = Some(StreamConn { key, rtc_server_id: None, handle: None, send: None, frame: None, _frames: None });
+        cx.notify();
+    }
+
+    fn stop_watching(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.watching.take() {
+            if let Some(h) = s.handle {
+                h.disconnect();
+            }
+            if let Some(img) = s.frame {
+                cx.drop_image(img, None);
+            }
+            self.client.gateway.send(dc_core::gateway::GatewayCommand::Raw(serde_json::json!({
+                "op": dc_core::gateway::op::STREAM_DELETE, "d": { "stream_key": s.key }
+            })));
+        }
+        cx.notify();
+    }
+
+    fn on_stream_dispatch(&mut self, name: &str, d: &serde_json::Value, cx: &mut Context<Self>) {
+        let Some(key) = d["stream_key"].as_str() else { return };
+        let mine = self.going_live.as_ref().is_some_and(|s| s.key == key);
+        let watching = self.watching.as_ref().is_some_and(|s| s.key == key);
+        if !mine && !watching {
+            return;
+        }
+        match name {
+            "STREAM_CREATE" => {
+                let id = d["rtc_server_id"].as_str().map(String::from);
+                if let Some(s) = if mine { self.going_live.as_mut() } else { self.watching.as_mut() } {
+                    s.rtc_server_id = id;
+                }
+            }
+            "STREAM_SERVER_UPDATE" => {
+                let me = self.client.store.read().me.as_ref().map(|u| u.id);
+                let session = self.voice.as_ref().and_then(|v| v.session_id.clone());
+                let channel = self.voice.as_ref().map(|v| v.channel.0).unwrap_or(0);
+                let (Some(me), Some(session), Some(token), Some(endpoint)) =
+                    (me, session, d["token"].as_str(), d["endpoint"].as_str())
+                else {
+                    return;
+                };
+                let settings = crate::config::Settings::load();
+                let devices = dc_voice::audio::Devices { input: settings.input_device, output: settings.output_device };
+                let slot = if mine { self.going_live.as_mut() } else { self.watching.as_mut() };
+                let Some(s) = slot else { return };
+                let Some(server_id) = s.rtc_server_id.clone() else { return };
+                let server = dc_voice::VoiceServer {
+                    server_id,
+                    user_id: me.to_string(),
+                    session_id: session,
+                    token: token.to_string(),
+                    endpoint: endpoint.to_string(),
+                };
+                let media = match s.send.clone() {
+                    Some((source, config)) => dc_voice::Media::GoLive { source, config },
+                    None => {
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<dc_voice::screen::VideoFrame>();
+                        s._frames = Some(cx.spawn(async move |this, cx| {
+                            while let Some(mut f) = rx.recv().await {
+                                // Only show the newest frame if we fell behind.
+                                while let Ok(newer) = rx.try_recv() {
+                                    f = newer;
+                                }
+                                let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { continue };
+                                let img = Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                                let ok = this.update(cx, |this, cx| {
+                                    if let Some(w) = this.watching.as_mut() {
+                                        if let Some(old) = w.frame.replace(img) {
+                                            cx.drop_image(old, None);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                                if ok.is_err() {
+                                    return;
+                                }
+                            }
+                        }));
+                        dc_voice::Media::Watch { frames: tx }
+                    }
+                };
+                if let Some(old) = s.handle.take() {
+                    old.disconnect();
+                }
+                let _g = runtime::handle().enter();
+                s.handle = Some(dc_voice::connect(server, channel, devices, false, false, media));
+            }
+            "STREAM_DELETE" => {
+                if mine {
+                    if let Some(s) = self.going_live.take() {
+                        if let Some(h) = s.handle {
+                            h.disconnect();
+                        }
+                    }
+                } else if let Some(s) = self.watching.take() {
+                    if let Some(h) = s.handle {
+                        h.disconnect();
+                    }
+                    if let Some(img) = s.frame {
+                        cx.drop_image(img, None);
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let sources = self.picker.clone()?;
+        let qualities = ["720p30", "720p60", "1080p30", "1080p60"];
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ca(dc_themes::Color(0x000000), 0.6))
+                .child(
+                    div()
+                        .w(px(560.))
+                        .max_h(px(560.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(c(t.chat))
+                        .shadow_lg()
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(c(t.header)).child("Go Live"))
+                        .child(
+                            div().flex().gap_2().children(qualities.into_iter().map(|q| {
+                                let sel = self.stream_quality == q;
+                                div()
+                                    .id(q)
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if sel { c(t.accent) } else { c(t.surface) })
+                                    .text_color(if sel { c(t.on_accent) } else { c(t.text) })
+                                    .child(q)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stream_quality = q;
+                                        cx.notify();
+                                    }))
+                            })),
+                        )
+                        .child(if sources.is_empty() {
+                            div().text_color(c(t.muted)).child("Nothing to share was found. Screen sharing needs Windows 10 or later.").into_any_element()
+                        } else {
+                            div()
+                                .id("sources")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .overflow_y_scroll()
+                                .max_h(px(360.))
+                                .children(sources.into_iter().enumerate().map(|(i, src)| {
+                                    let label = format!("{} {}", if src.is_window { "🗔" } else { "🖥" }, src.name);
+                                    div()
+                                        .id(("src", i))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(c(t.surface))
+                                        .hover(|d| d.bg(c(t.hover)))
+                                        .text_color(c(t.text))
+                                        .truncate()
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.start_go_live(src.clone(), cx)))
+                                }))
+                                .into_any_element()
+                        })
+                        .child(ui::link_button("cancel-live", "Cancel", cx).on_click(cx.listener(|this, _, _, cx| {
+                            this.picker = None;
+                            cx.notify();
+                        }))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_stream_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let w = self.watching.as_ref()?;
+        let who = w.key.rsplit(':').next().and_then(|u| u.parse().ok()).map(Snowflake);
+        let name = who
+            .and_then(|u| self.client.store.read().users.get(&u).map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| "Stream".into());
+        let status = match w.handle.as_ref().map(|h| h.status()) {
+            Some(dc_voice::Status::Disconnected(r)) => Some(r),
+            _ if w.frame.is_none() => Some("Waiting for video…".into()),
+            _ => None,
+        };
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(gpui::black())
+                .child(
+                    div()
+                        .h(px(48.))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .bg(c(t.chat))
+                        .child(live_badge(cx))
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
+                        .child(ui::button("stop-watching", "Stop Watching", cx).on_click(cx.listener(|this, _, _, cx| this.stop_watching(cx)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(w.frame.clone().map(|f| img(f).size_full().object_fit(gpui::ObjectFit::Contain)))
+                        .children(status.map(|s| div().text_color(gpui::white()).child(s))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_voice_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -520,6 +850,26 @@ impl MainView {
                         .child(div().text_xs().text_color(c(t.muted)).truncate().child(place))
                         .when_some(extra, |d, e| d.child(div().text_xs().text_color(c(t.muted)).truncate().child(e))),
                 )
+                .child({
+                    let live = self.going_live.is_some();
+                    div()
+                        .id("go-live")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(if live { c(t.danger) } else { c(t.text) })
+                        .hover(|d| d.bg(c(t.hover)))
+                        .child(if live { "Stop Live" } else { "🖥 Go Live" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if live {
+                                this.stop_go_live(cx)
+                            } else {
+                                this.open_picker(cx)
+                            }
+                        }))
+                })
                 .child(
                     div()
                         .id("leave-voice")
@@ -608,6 +958,7 @@ impl MainView {
                             .child(name.to_uppercase())
                             .into_any_element(),
                         k if k.is_voice() => {
+                            let guild = ch.guild_id;
                             let speaking: Vec<u64> = self.voice.as_ref().and_then(|v| v.handle.as_ref()).map(|h| h.speaking()).unwrap_or_default();
                             let members: Vec<AnyElement> = s
                                 .voice_members(id)
@@ -633,11 +984,19 @@ impl MainView {
                                         )
                                         .child(uname)
                                         .when(v.self_mute || v.mute, |d| d.child("🔇"))
-                                        .when(v.self_stream, |d| d.child(live_badge(cx)))
+                                        .when(v.self_stream, |d| {
+                                            let user = v.user_id;
+                                            d.child(
+                                                div()
+                                                    .id(("watch", user.0))
+                                                    .cursor_pointer()
+                                                    .child(live_badge(cx))
+                                                    .on_click(cx.listener(move |this, _, _, cx| this.watch_user(guild, id, user, cx))),
+                                            )
+                                        })
                                         .into_any_element()
                                 })
                                 .collect();
-                            let guild = ch.guild_id;
                             let in_it = self.voice.as_ref().is_some_and(|v| v.channel == id);
                             div()
                                 .child(
@@ -1058,7 +1417,11 @@ impl Render for MainView {
             .text_color(c(t.text))
             .child(self.render_rail(cx))
             .child(self.render_sidebar(cx))
-            .child(self.render_chat(cx))
+            .child(match self.render_stream_view(cx) {
+                Some(v) => v,
+                None => self.render_chat(cx).into_any_element(),
+            })
+            .children(self.render_picker(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }
 }

@@ -166,6 +166,17 @@ pub struct Devices {
     pub output: Option<String>,
 }
 
+/// Which devices a connection uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioMode {
+    /// Microphone in, speakers out (a normal call).
+    Call,
+    /// Capture what's playing on the speakers (Go Live audio), no playback.
+    Loopback,
+    /// Speakers only (watching a stream).
+    ListenOnly,
+}
+
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
     let host = cpal::default_host();
     let inputs = host.input_devices().map(|d| d.filter_map(|x| x.name().ok()).collect()).unwrap_or_default();
@@ -175,12 +186,12 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
 
 impl AudioIo {
     /// Start capture and playback on a dedicated thread (cpal streams aren't `Send`).
-    pub fn start(shared: Arc<Shared>, devices: Devices) -> Self {
+    pub fn start(shared: Arc<Shared>, devices: Devices, mode: AudioMode) -> Self {
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("driftcord-audio".into())
             .spawn(move || {
-                let streams = open_streams(&s, &devices);
+                let streams = open_streams(&s, &devices, mode);
                 if let Err(e) = &streams {
                     tracing::warn!("audio devices: {e}");
                 }
@@ -199,19 +210,24 @@ fn pick(devs: impl Iterator<Item = cpal::Device>, name: &Option<String>) -> Opti
     devs.into_iter().find(|d| d.name().ok().as_ref() == Some(name))
 }
 
-fn open_streams(s: &Arc<Shared>, devices: &Devices) -> Result<(Option<cpal::Stream>, Option<cpal::Stream>), String> {
+fn open_streams(s: &Arc<Shared>, devices: &Devices, mode: AudioMode) -> Result<(Option<cpal::Stream>, Option<cpal::Stream>), String> {
     let host = cpal::default_host();
     let err = |e: cpal::StreamError| tracing::warn!("audio stream: {e}");
 
-    // Microphone
-    let input = host
-        .input_devices()
-        .ok()
-        .and_then(|d| pick(d, &devices.input))
-        .or_else(|| host.default_input_device());
+    // Microphone, or the speakers themselves for loopback (WASAPI supports
+    // opening an input stream on an output device).
+    let input = match mode {
+        AudioMode::Call => host.input_devices().ok().and_then(|d| pick(d, &devices.input)).or_else(|| host.default_input_device()),
+        AudioMode::Loopback => host.output_devices().ok().and_then(|d| pick(d, &devices.output)).or_else(|| host.default_output_device()),
+        AudioMode::ListenOnly => None,
+    };
     let in_stream = match input {
         Some(dev) => {
-            let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
+            let cfg = match mode {
+                AudioMode::Loopback => dev.default_output_config(),
+                _ => dev.default_input_config(),
+            }
+            .map_err(|e| e.to_string())?;
             let ch = cfg.channels() as usize;
             let rate = cfg.sample_rate().0;
             let fmt = cfg.sample_format();
@@ -245,11 +261,10 @@ fn open_streams(s: &Arc<Shared>, devices: &Devices) -> Result<(Option<cpal::Stre
     };
 
     // Speakers
-    let output = host
-        .output_devices()
-        .ok()
-        .and_then(|d| pick(d, &devices.output))
-        .or_else(|| host.default_output_device());
+    let output = match mode {
+        AudioMode::Loopback => None,
+        _ => host.output_devices().ok().and_then(|d| pick(d, &devices.output)).or_else(|| host.default_output_device()),
+    };
     let out_stream = match output {
         Some(dev) => {
             let cfg = dev.default_output_config().map_err(|e| e.to_string())?;

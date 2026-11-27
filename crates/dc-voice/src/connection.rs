@@ -1,6 +1,8 @@
 //! A live voice connection: voice gateway + UDP media + Opus + DAVE + audio devices.
 
-use crate::audio::{self, AudioIo, Devices, Shared, CHANNELS, FRAME};
+use crate::audio::{self, AudioIo, AudioMode, Devices, Shared, CHANNELS, FRAME};
+use crate::screen::{self, Source, StreamConfig, VideoFrame};
+use crate::video::{self, Depacketizer, VIDEO_CLOCK};
 use crate::dave::{Dave, Out};
 use crate::gateway::{self, op, VoiceServer, PREFERRED_MODE};
 use crate::rtp::{self, Crypto};
@@ -21,6 +23,16 @@ const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
 /// Mic level that counts as speaking (~ -40 dBFS).
 const VAD_THRESHOLD: f32 = 0.01;
 const VAD_HANGOVER: Duration = Duration::from_millis(300);
+
+/// What a connection carries besides voice.
+pub enum Media {
+    /// A normal voice call (mic + speakers).
+    Call,
+    /// Our Go Live stream: capture `source` and send it, plus system audio.
+    GoLive { source: Source, config: StreamConfig },
+    /// Watching someone's stream: decoded frames go to `frames`.
+    Watch { frames: mpsc::UnboundedSender<VideoFrame> },
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -89,7 +101,7 @@ impl VoiceHandle {
 }
 
 /// Connect to a voice server. Must be called inside a Tokio runtime.
-pub fn connect(server: VoiceServer, channel_id: u64, devices: Devices, muted: bool, deafened: bool) -> VoiceHandle {
+pub fn connect(server: VoiceServer, channel_id: u64, devices: Devices, muted: bool, deafened: bool, media: Media) -> VoiceHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let state = Arc::new(Mutex::new(State {
         status: Status::Connecting,
@@ -101,7 +113,7 @@ pub fn connect(server: VoiceServer, channel_id: u64, devices: Devices, muted: bo
     let me = server.user_id.parse().unwrap_or(0);
     let st = state.clone();
     tokio::spawn(async move {
-        let reason = match run(server, channel_id, devices, muted, deafened, rx, st.clone()).await {
+        let reason = match run(server, channel_id, devices, muted, deafened, media, rx, st.clone()).await {
             Ok(()) => "Disconnected".to_string(),
             Err(e) => e,
         };
@@ -116,9 +128,46 @@ async fn run(
     devices: Devices,
     muted: bool,
     deafened: bool,
+    media: Media,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     state: Arc<Mutex<State>>,
 ) -> Result<(), String> {
+    let video_enabled = !matches!(media, Media::Call);
+    let audio_mode = match &media {
+        Media::Call => AudioMode::Call,
+        Media::GoLive { .. } => AudioMode::Loopback,
+        Media::Watch { .. } => AudioMode::ListenOnly,
+    };
+    // Go Live: encoded frames arrive here from the capture thread.
+    let (au_tx, mut au_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut _capture: Option<screen::Capture> = None;
+    let mut video_ssrc: u32 = 0;
+    let mut rtx_ssrc: u32 = 0;
+    let mut vseq: u16 = rand::random();
+    let video_start = Instant::now();
+    // Watch: decode on a plain thread so the network loop never stalls.
+    let mut depack = Depacketizer::default();
+    let mut decode_tx: Option<std::sync::mpsc::Sender<Vec<u8>>> = None;
+    let mut need_keyframe = true;
+    let mut last_pli = Instant::now() - Duration::from_secs(10);
+    if let Media::Watch { frames } = &media {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let frames = frames.clone();
+        std::thread::Builder::new()
+            .name("driftcord-decode".into())
+            .spawn(move || {
+                let Ok(mut dec) = screen::H264Decoder::new() else { return };
+                while let Ok(au) = rx.recv() {
+                    if let Some(f) = dec.decode(&au) {
+                        if frames.send(f).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        decode_tx = Some(tx);
+    }
     let me: u64 = server.user_id.parse().unwrap_or(0);
     let (ws, _) = tokio_tungstenite::connect_async(server.url()).await.map_err(|e| format!("voice connect: {e}"))?;
     let (mut sink, mut stream) = ws.split();
@@ -184,10 +233,14 @@ async fn run(
                                 let ms = d["heartbeat_interval"].as_f64().unwrap_or(13_750.0) as u64;
                                 heartbeat = tokio::time::interval(Duration::from_millis(ms));
                                 hello = true;
-                                send_json!(server.identify(false));
+                                send_json!(server.identify(video_enabled));
                             }
                             op::READY => {
                                 ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
+                                if let Some(st) = d["streams"].as_array().and_then(|a| a.first()) {
+                                    video_ssrc = st["ssrc"].as_u64().unwrap_or(0) as u32;
+                                    rtx_ssrc = st["rtx_ssrc"].as_u64().unwrap_or(0) as u32;
+                                }
                                 let ip = d["ip"].as_str().unwrap_or_default().to_string();
                                 let port = d["port"].as_u64().unwrap_or(0) as u16;
                                 let sock = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
@@ -211,7 +264,13 @@ async fn run(
                                 crypto = Some(Crypto::new(&key));
                                 let v = d["dave_protocol_version"].as_u64().unwrap_or(0) as u16;
                                 send_out!(dave.on_session_description(v));
-                                _audio = Some(AudioIo::start(shared.clone(), devices.clone()));
+                                _audio = Some(AudioIo::start(shared.clone(), devices.clone(), audio_mode));
+                                if let Media::GoLive { source, config } = &media {
+                                    let (w, h) = (config.max_width, config.max_height);
+                                    send_json!(gateway::video(ssrc, video_ssrc, rtx_ssrc, w, h, config.fps, config.bitrate));
+                                    send_json!(gateway::speaking(ssrc, true));
+                                    _capture = Some(screen::start(source, *config, au_tx.clone())?);
+                                }
                                 let mut s = state.lock();
                                 s.status = Status::Connected;
                                 s.started = Instant::now();
@@ -220,6 +279,12 @@ async fn run(
                                 if let (Some(u), Some(s)) = (d["user_id"].as_str().and_then(|u| u.parse().ok()), d["ssrc"].as_u64()) {
                                     ssrc_user.insert(s as u32, u);
                                     if let Some(g) = volumes.get(&u) { shared.mixer.lock().set_gain(s as u32, *g); }
+                                }
+                            }
+                            op::VIDEO => {
+                                // Someone's video: map their video SSRC to them.
+                                if let (Some(u), Some(vs)) = (d["user_id"].as_str().and_then(|u| u.parse().ok()), d["video_ssrc"].as_u64()) {
+                                    if vs != 0 { ssrc_user.insert(vs as u32, u); }
                                 }
                             }
                             op::CLIENT_DISCONNECT => {
@@ -296,10 +361,23 @@ async fn run(
                     rtp_ts = rtp_ts.wrapping_add(FRAME as u32);
                 }
             }
+            au = au_rx.recv() => {
+                let (Some(au), Some(c), Some(sock)) = (au, crypto.as_mut(), &udp) else { continue };
+                let Some(frame) = dave.encrypt_video(&au) else { continue };
+                let ts = (video_start.elapsed().as_secs_f64() * VIDEO_CLOCK as f64) as u32;
+                for (payload, marker) in video::packetize(&frame) {
+                    let header = video::video_rtp_header(vseq, ts, video_ssrc, marker);
+                    let pkt = c.seal(&header, &payload);
+                    let _ = sock.send(&pkt).await;
+                    vseq = vseq.wrapping_add(1);
+                }
+            }
             got = udp_recv => {
                 let Some(n) = got else { continue };
                 let pkt = &udp_buf[..n];
-                if n < rtp::RTP_HEADER_LEN || pkt[1] & 0x7f != rtp::OPUS_PAYLOAD_TYPE { continue; }
+                if n < rtp::RTP_HEADER_LEN { continue; }
+                let pt = pkt[1] & 0x7f;
+                if pt != rtp::OPUS_PAYLOAD_TYPE && pt != video::H264_PAYLOAD_TYPE { continue; }
                 let Some(c) = crypto.as_ref() else { continue };
                 let their_ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 let Ok(mut plain) = c.open(pkt) else { continue };
@@ -311,6 +389,36 @@ async fn run(
                     plain.drain(..words * 4);
                 }
                 let user = ssrc_user.get(&their_ssrc).copied();
+                if pt == video::H264_PAYLOAD_TYPE {
+                    let Some(dtx) = &decode_tx else { continue };
+                    let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+                    let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                    let marker = pkt[1] & 0x80 != 0;
+                    if let Some(au) = depack.push(their_ssrc, seq, ts, marker, &plain) {
+                        let au = match user {
+                            Some(u) => match dave.decrypt(u, MediaType::VIDEO, &au) { Some(f) => f, None => continue },
+                            None if !dave.active() => au,
+                            None => continue,
+                        };
+                        if need_keyframe && !video::is_keyframe(&au) {
+                            // Ask the streamer for a keyframe (RTCP PLI), at most once a second.
+                            if last_pli.elapsed() > Duration::from_secs(1) {
+                                last_pli = Instant::now();
+                                if let (Some(c), Some(sock)) = (crypto.as_mut(), &udp) {
+                                    let mut h = [0u8; 8];
+                                    h[0] = 0x81; h[1] = 206; h[2..4].copy_from_slice(&2u16.to_be_bytes());
+                                    h[4..8].copy_from_slice(&ssrc.to_be_bytes());
+                                    let pli = c.seal(&h, &their_ssrc.to_be_bytes());
+                                    let _ = sock.send(&pli).await;
+                                }
+                            }
+                            continue;
+                        }
+                        need_keyframe = false;
+                        let _ = dtx.send(au);
+                    }
+                    continue;
+                }
                 let opus_frame = match user {
                     Some(u) => match dave.decrypt(u, MediaType::AUDIO, &plain) { Some(f) => f, None => continue },
                     None if !dave.active() => plain,

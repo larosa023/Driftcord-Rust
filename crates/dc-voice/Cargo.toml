@@ -19,3 +19,7 @@ rand = "0.8"
 davey = "0.2"
 opus = "0.3"
 cpal = "0.16"
+openh264 = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2"

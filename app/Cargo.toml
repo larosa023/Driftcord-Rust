@@ -28,3 +28,5 @@ dirs = "6"
 parking_lot.workspace = true
 unicode-segmentation = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+image = { version = "0.25", default-features = false }
+smallvec = "1"

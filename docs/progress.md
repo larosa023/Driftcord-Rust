@@ -25,7 +25,8 @@ The single public release is cut when every box is checked.
 - [ ] Multi-line composer, emoji/GIF/sticker pickers, paste images, mentions autocomplete, slash commands
 - [x] Permissions (hide unreadable channels; ShowHiddenChannels plugin), server nicknames, role colors
 - [x] Member list (live, with role groups and presence), profile cards with bio and Message button
-- [ ] Threads & forums views, pins, search UI, polls, friends page, notifications, mute settings
+- [x] Threads under channels, forum post lists, pinned messages, message search, Friends page (online/all/pending/blocked, accept/ignore), desktop notifications for DMs and mentions
+- [ ] Polls, per-channel mute settings
 - [ ] Voice extras: noise suppression, push-to-talk, per-user volume slider UI, input sensitivity setting
 - [ ] Video extras: camera, exclude Driftcord's own audio from Go Live (process loopback), hardware encoding, stream preview thumbnails
 - [ ] Remaining UI-flag plugins wired; more Vencord ports

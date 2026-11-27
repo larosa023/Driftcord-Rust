@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false }
 smallvec = "1"
 single-instance = "0.3"
 raw-window-handle = "0.6"
+notify-rust = "4"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.27"

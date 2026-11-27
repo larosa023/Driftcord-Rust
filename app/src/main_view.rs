@@ -66,6 +66,11 @@ pub struct MainView {
     picker: Option<Vec<dc_voice::screen::Source>>,
     stream_quality: &'static str,
     show_members: bool,
+    friends_tab: u8,
+    pins: Option<(Snowflake, Option<Vec<Message>>)>,
+    search: Entity<TextInput>,
+    results: Option<(String, Option<Vec<Message>>)>,
+    window_active: bool,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -83,7 +88,13 @@ impl MainView {
         });
 
         let composer = cx.new(|cx| TextInput::new(cx, "Message"));
+        let search = cx.new(|cx| TextInput::new(cx, "Search"));
         let subs = vec![
+            cx.subscribe(&search, |this, _, _: &Submitted, cx| this.run_search(cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
+                cx.notify();
+            }),
             cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx)),
             cx.observe(&composer, |this, composer, cx| {
                 if !composer.read(cx).text().is_empty() {
@@ -139,6 +150,9 @@ impl MainView {
                         }
                         if name.starts_with("STREAM_") {
                             this.on_stream_dispatch(&name, &data, cx);
+                        }
+                        if name == "MESSAGE_CREATE" {
+                            this.maybe_notify(&data);
                         }
                     }
                 });
@@ -197,6 +211,11 @@ impl MainView {
             picker: None,
             stream_quality: "720p30",
             show_members: true,
+            friends_tab: 0,
+            pins: None,
+            search,
+            results: None,
+            window_active: true,
             profile: None,
             _voice_ticker: None,
             _tasks: tasks,
@@ -249,6 +268,8 @@ impl MainView {
             None => {
                 self.channel = None;
                 self.list.reset(0);
+                self.pins = None;
+                self.results = None;
             }
         }
         cx.notify();
@@ -261,7 +282,8 @@ impl MainView {
         }
         self.reply_to = None;
         self.editing = None;
-        let loaded = self.client.store.read().messages.contains_key(&ch);
+        let is_forum = self.client.store.read().channels.get(&ch).is_some_and(|c| matches!(c.kind, ChannelKind::Forum | ChannelKind::Media));
+        let loaded = is_forum || self.client.store.read().messages.contains_key(&ch);
         self.list.reset(self.message_count());
         if !loaded {
             let rest = self.client.rest.clone();
@@ -432,6 +454,369 @@ impl MainView {
             }
         })
         .detach();
+    }
+
+    // ── Friends, pins, search, notifications ────────────────────────────────
+
+    fn maybe_notify(&self, d: &serde_json::Value) {
+        let Ok(m) = serde_json::from_value::<Message>(d.clone()) else { return };
+        let s = self.client.store.read();
+        let me = s.me.as_ref().map(|u| u.id);
+        if Some(m.author.id) == me {
+            return;
+        }
+        let looking = self.window_active && self.channel == Some(m.channel_id);
+        let chan = s.channels.get(&m.channel_id);
+        let is_dm = chan.is_some_and(|c| c.kind.is_dm());
+        let mentioned = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)) || m.mention_everyone;
+        if looking || !(is_dm || mentioned) {
+            return;
+        }
+        let where_ = match chan {
+            Some(c) if !c.kind.is_dm() => format!(" (#{})", c.name.clone().unwrap_or_default()),
+            _ => String::new(),
+        };
+        let title = format!("{}{where_}", m.author.display_name());
+        let body: String = format::resolve(&m.content, &s, m.guild_id).chars().take(200).collect();
+        drop(s);
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new().appname("Driftcord").summary(&title).body(&body).show();
+        });
+    }
+
+    fn set_friend(&mut self, user: Snowflake, add: bool) {
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.set_relationship(user, add).await;
+        });
+    }
+
+    fn toggle_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        if self.pins.as_ref().is_some_and(|p| p.0 == ch) {
+            self.pins = None;
+            cx.notify();
+            return;
+        }
+        self.pins = Some((ch, None));
+        let rest = self.client.rest.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.pins(ch).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(p) = this.pins.as_mut().filter(|p| p.0 == ch) {
+                    p.1 = Some(r.unwrap_or_default());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let q = self.search.read(cx).text();
+        if q.trim().is_empty() {
+            self.results = None;
+            cx.notify();
+            return;
+        }
+        let guild = self.guild;
+        self.results = Some((q.clone(), None));
+        let rest = self.client.rest.clone();
+        let query = q.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.search(guild, ch, &query).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(res) = this.results.as_mut().filter(|r| r.0 == q) {
+                    res.1 = Some(r.unwrap_or_default());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn jump_to(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
+        self.pins = None;
+        self.results = None;
+        let guild = self.client.store.read().channels.get(&ch).and_then(|c| c.guild_id);
+        self.guild = guild;
+        self.select_channel(ch, cx);
+    }
+
+    /// Pins or search results, shown as a panel on the right.
+    fn render_side_results(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let (title, msgs, loading) = if let Some((_, r)) = &self.results {
+            ("Search results", r.clone().unwrap_or_default(), r.is_none())
+        } else if let Some((_, p)) = &self.pins {
+            ("Pinned messages", p.clone().unwrap_or_default(), p.is_none())
+        } else {
+            return None;
+        };
+        let s = self.client.store.read();
+        let rows: Vec<AnyElement> = msgs
+            .iter()
+            .map(|m| {
+                let ch = m.channel_id;
+                let text: String = format::resolve(&m.content, &s, m.guild_id).chars().take(300).collect();
+                div()
+                    .id(("result", m.id.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.chat))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(m.author.display_name().to_string()))
+                            .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(m.id))),
+                    )
+                    .child(div().text_sm().text_color(c(t.text)).child(text))
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to(ch, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        drop(s);
+        let empty = rows.is_empty() && !loading;
+        Some(
+            div()
+                .w(px(360.))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(c(t.sidebar))
+                .child(
+                    div()
+                        .h(px(48.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
+                        .child(
+                            div()
+                                .id("close-side")
+                                .cursor_pointer()
+                                .text_color(c(t.muted))
+                                .child("✕")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pins = None;
+                                    this.results = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("side-results")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(loading, |d| d.child(div().p_4().text_color(c(t.muted)).child("Loading…")))
+                        .when(empty, |d| d.child(div().p_4().text_color(c(t.muted)).child("Nothing here.")))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The Friends page shown on Home when no conversation is open.
+    fn render_friends(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let s = self.client.store.read();
+        let tab = self.friends_tab;
+        let mut people: Vec<(Snowflake, u8)> = s
+            .relationships
+            .iter()
+            .map(|(id, kind)| (*id, *kind))
+            .filter(|(id, kind)| match tab {
+                0 => *kind == 1 && !matches!(s.presence.get(id), None | Some(dc_core::Status::Offline) | Some(dc_core::Status::Invisible)),
+                1 => *kind == 1,
+                2 => *kind == 3 || *kind == 4,
+                _ => *kind == 2,
+            })
+            .collect();
+        people.sort_by_key(|(id, _)| s.users.get(id).map(|u| u.display_name().to_lowercase()).unwrap_or_default());
+        let rows: Vec<AnyElement> = people
+            .into_iter()
+            .map(|(id, kind)| {
+                let u = s.users.get(&id).cloned().unwrap_or_default();
+                let status = s.presence.get(&id).copied().unwrap_or_default();
+                let label = match kind {
+                    3 => "Incoming friend request".to_string(),
+                    4 => "Outgoing friend request".to_string(),
+                    2 => "Blocked".to_string(),
+                    _ => format!("{status:?}"),
+                };
+                let mut actions = div().flex().gap_2();
+                match kind {
+                    3 => {
+                        actions = actions
+                            .child(ui::button(("accept", id.0), "Accept", cx).on_click(cx.listener(move |this, _, _, _| this.set_friend(id, true))))
+                            .child(ui::link_button(("decline", id.0), "Ignore", cx).on_click(cx.listener(move |this, _, _, _| this.set_friend(id, false))));
+                    }
+                    4 => {
+                        actions = actions.child(ui::link_button(("cancel", id.0), "Cancel", cx).on_click(cx.listener(move |this, _, _, _| this.set_friend(id, false))));
+                    }
+                    2 => {
+                        actions = actions.child(ui::link_button(("unblock", id.0), "Unblock", cx).on_click(cx.listener(move |this, _, _, _| this.set_friend(id, false))));
+                    }
+                    _ => {
+                        actions = actions.child(ui::button(("msg", id.0), "Message", cx).on_click(cx.listener(move |this, _, _, cx| this.message_user(id, cx))));
+                    }
+                }
+                div()
+                    .id(("friend", id.0))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child(div().relative().child(ui::avatar(u.avatar_url(64), 36.)).child(div().absolute().bottom_0().right_0().child(status_dot(status, cx))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(u.display_name().to_string()))
+                            .child(div().text_xs().text_color(c(t.muted)).child(label)),
+                    )
+                    .child(actions)
+                    .into_any_element()
+            })
+            .collect();
+        drop(s);
+        let tabs = ["Online", "All", "Pending", "Blocked"];
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(c(t.chat))
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child("Friends"))
+                    .children(tabs.into_iter().enumerate().map(|(i, name)| {
+                        let sel = tab == i as u8;
+                        div()
+                            .id(name)
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(sel, |d| d.bg(c(t.selected)))
+                            .text_color(if sel { c(t.header) } else { c(t.muted) })
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.friends_tab = i as u8;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .id("friends")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .when(rows.is_empty(), |d| d.child(div().text_color(c(t.muted)).child("No one here yet.")))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_forum(&self, forum: Snowflake, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let s = self.client.store.read();
+        let name = s.channels.get(&forum).and_then(|c| c.name.clone()).unwrap_or_default();
+        let posts: Vec<AnyElement> = s
+            .threads_of(forum)
+            .into_iter()
+            .map(|th| {
+                let tid = th.id;
+                let unread = s.is_unread(th);
+                let author = th.owner_id.and_then(|o| s.users.get(&o)).map(|u| u.display_name().to_string()).unwrap_or_default();
+                div()
+                    .id(("post", tid.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(c(t.surface))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child(
+                        div()
+                            .font_weight(if unread { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
+                            .text_color(c(t.header))
+                            .child(th.name.clone().unwrap_or_default()),
+                    )
+                    .child(div().text_xs().text_color(c(t.muted)).child(format!("{author} · {}", format::timestamp(th.id))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_channel(tid, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        drop(s);
+        let empty = posts.is_empty();
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(c(t.chat))
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.header))
+                    .child(format!("💬 {name}")),
+            )
+            .child(
+                div()
+                    .id("forum-posts")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(empty, |d| d.child(div().text_color(c(t.muted)).child("No active posts.")))
+                    .children(posts),
+            )
+            .into_any_element()
     }
 
     fn render_members(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1242,12 +1627,39 @@ impl MainView {
                                 .into_any_element()
                         }
                         _ if locked => channel_row(("ch", id.0), format!("🔒 {name}"), false, false, 0, cx).opacity(0.5).into_any_element(),
-                        _ => {
+                        kind => {
                             let selected = self.channel == Some(id);
                             let unread = s.is_unread(ch);
                             let mentions = s.mentions.get(&id).copied().unwrap_or(0);
-                            channel_row(("ch", id.0), format!("# {name}"), selected, unread, mentions, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx)))
+                            let icon = match kind {
+                                ChannelKind::Forum | ChannelKind::Media => "💬",
+                                ChannelKind::Announcement => "📢",
+                                _ => "#",
+                            };
+                            // Active threads under text channels (forum posts open in the forum view).
+                            let threads: Vec<AnyElement> = if kind == ChannelKind::Forum || kind == ChannelKind::Media {
+                                vec![]
+                            } else {
+                                s.threads_of(id)
+                                    .into_iter()
+                                    .take(5)
+                                    .map(|th| {
+                                        let tid = th.id;
+                                        let tsel = self.channel == Some(tid);
+                                        channel_row(("th", tid.0), format!("↳ {}", th.name.clone().unwrap_or_default()), tsel, s.is_unread(th), 0, cx)
+                                            .pl_6()
+                                            .text_sm()
+                                            .on_click(cx.listener(move |this, _, _, cx| this.select_channel(tid, cx)))
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            };
+                            div()
+                                .child(
+                                    channel_row(("ch", id.0), format!("{icon} {name}"), selected, unread, mentions, cx)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx))),
+                                )
+                                .children(threads)
                                 .into_any_element()
                         }
                     }
@@ -1313,7 +1725,23 @@ impl MainView {
                     .truncate()
                     .child(title),
             )
-            .child(div().id("channels").flex_1().overflow_y_scroll().py_2().children(rows))
+            .child(
+                div()
+                    .id("channels")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .py_2()
+                    .when(self.guild.is_none(), |d| {
+                        d.child(
+                            channel_row("friends-row", "👋 Friends".into(), self.channel.is_none(), false, 0, cx).on_click(cx.listener(|this, _, _, cx| {
+                                this.channel = None;
+                                this.list.reset(0);
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .children(rows),
+            )
             .children(self.render_voice_panel(cx))
             .child(self.render_user_panel(me, cx))
     }
@@ -1542,6 +1970,14 @@ impl MainView {
         });
         drop(s);
 
+        if self.channel.is_none() && self.guild.is_none() && !self.connecting {
+            return self.render_friends(cx);
+        }
+        if let Some(forum) = self.channel.filter(|ch| {
+            self.client.store.read().channels.get(ch).is_some_and(|c| matches!(c.kind, ChannelKind::Forum | ChannelKind::Media))
+        }) {
+            return self.render_forum(forum, cx);
+        }
         if self.channel.is_none() {
             return div()
                 .flex_1()
@@ -1577,10 +2013,24 @@ impl MainView {
                     .border_b_1()
                     .border_color(c(t.border))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
-                    .when(!topic.is_empty(), |d| d.child(div().flex_1().truncate().text_sm().text_color(c(t.muted)).child(topic)))
+                    .when(!topic.is_empty(), |d| d.child(div().max_w(px(400.)).truncate().text_sm().text_color(c(t.muted)).child(topic)))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pins")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(if self.pins.is_some() { c(t.header) } else { c(t.muted) })
+                            .hover(|d| d.bg(c(t.hover)))
+                            .child("📌")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pins(cx))),
+                    )
+                    .child(div().w(px(180.)).px_2().py_1().rounded_md().bg(c(t.rail)).text_sm().child(self.search.clone()))
                     .when(!is_dm, |d| {
                         let on = self.show_members;
-                        d.child(div().flex_1()).child(
+                        d.child(
                             div()
                                 .id("toggle-members")
                                 .px_2()
@@ -1598,7 +2048,7 @@ impl MainView {
                     })
                     .when(is_dm, |d| {
                         let ch = self.channel.unwrap();
-                        d.child(div().flex_1()).child(
+                        d.child(
                             div()
                                 .id("start-call")
                                 .px_2()
@@ -1721,7 +2171,7 @@ impl Render for MainView {
                 Some(v) => v,
                 None => self.render_chat(cx).into_any_element(),
             })
-            .children(self.render_members(cx))
+            .children(self.render_side_results(cx).or_else(|| self.render_members(cx)))
             .children(self.render_picker(cx))
             .children(self.render_profile(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))

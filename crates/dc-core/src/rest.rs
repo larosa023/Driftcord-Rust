@@ -297,9 +297,38 @@ impl Rest {
         self.get(&format!("/channels/{channel}/pins")).await
     }
 
+    /// Search messages in a server (or a DM when `guild` is None, using `channel`).
+    pub async fn search(&self, guild: Option<Snowflake>, channel: Snowflake, query: &str) -> Result<Vec<Message>, RestError> {
+        let q = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+        let path = match guild {
+            Some(g) => format!("/guilds/{g}/messages/search?content={q}"),
+            None => format!("/channels/{channel}/messages/search?content={q}"),
+        };
+        let v: Value = self.get(&path).await?;
+        // Results come as [[hit, context...], ...]; take the hit.
+        Ok(v["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.as_array().and_then(|g| g.first()).cloned())
+            .filter_map(|m| serde_json::from_value(m).ok())
+            .collect())
+    }
+
     pub async fn search_guild(&self, guild: Snowflake, query: &str) -> Result<Value, RestError> {
         let q = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
         self.get(&format!("/guilds/{guild}/messages/search?content={q}")).await
+    }
+
+    /// Accept a friend request / send one (`PUT`), or remove/decline/unblock (`DELETE`).
+    pub async fn set_relationship(&self, user: Snowflake, add: bool) -> Result<(), RestError> {
+        let path = format!("/users/@me/relationships/{user}");
+        if add {
+            self.send(Method::PUT, &path, |b| b.json(&json!({}))).await?;
+        } else {
+            self.send(Method::DELETE, &path, |b| b).await?;
+        }
+        Ok(())
     }
 
     pub async fn profile(&self, user: Snowflake, guild: Option<Snowflake>) -> Result<Value, RestError> {

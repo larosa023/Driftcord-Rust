@@ -157,6 +157,13 @@ impl State {
         (name, color)
     }
 
+    /// Active threads (and forum posts) under a channel, newest first.
+    pub fn threads_of(&self, parent: Snowflake) -> Vec<&Channel> {
+        let mut v: Vec<&Channel> = self.channels.values().filter(|c| c.kind.is_thread() && c.parent_id == Some(parent)).collect();
+        v.sort_by(|a, b| b.last_message_id.unwrap_or(b.id).cmp(&a.last_message_id.unwrap_or(a.id)));
+        v
+    }
+
     pub fn is_unread(&self, channel: &Channel) -> bool {
         match (channel.last_message_id, self.read_states.get(&channel.id)) {
             (Some(last), Some(read)) => last > *read,
@@ -379,6 +386,15 @@ impl Store {
                 let g = c.guild_id;
                 s.insert_channel(c, g);
                 Change::Channels(g)
+            }
+            "THREAD_LIST_SYNC" => {
+                let gid = serde_json::from_value::<Snowflake>(d["guild_id"].clone()).ok();
+                for t in d["threads"].as_array().into_iter().flatten() {
+                    if let Ok(c) = serde_json::from_value::<Channel>(t.clone()) {
+                        s.insert_channel(c, gid);
+                    }
+                }
+                Change::Channels(gid)
             }
             "CHANNEL_DELETE" | "THREAD_DELETE" => {
                 let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) else { return };

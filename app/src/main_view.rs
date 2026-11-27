@@ -1,0 +1,1020 @@
+//! The logged-in window: server rail, channel list, chat, and settings.
+
+use crate::format;
+use crate::input::{Submitted, TextInput};
+use crate::runtime;
+use crate::settings_view::SettingsView;
+use crate::theme::{c, ca, tokens};
+use crate::ui;
+use dc_core::store::Change;
+use dc_core::{ChannelKind, Client, ClientNotice, Message, Snowflake};
+use dc_plugins::{Outgoing, Registry};
+use gpui::{
+    div, img, list, prelude::*, px, AnyElement, App, Context, Entity, EventEmitter, Focusable, FontWeight, ListAlignment,
+    ListState, SharedString, Task, Window,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct LoggedOut;
+
+pub struct MainView {
+    client: Client,
+    plugins: Arc<Registry>,
+    guild: Option<Snowflake>,
+    channel: Option<Snowflake>,
+    list: ListState,
+    composer: Entity<TextInput>,
+    settings: Option<Entity<SettingsView>>,
+    reply_to: Option<Snowflake>,
+    editing: Option<Snowflake>,
+    connecting: bool,
+    reconnecting: bool,
+    loading_older: HashSet<Snowflake>,
+    /// Channels where we've reached the first message.
+    history_done: HashSet<Snowflake>,
+    last_typing: Option<Instant>,
+    update_ready: Option<String>,
+    _tasks: Vec<Task<()>>,
+    _subs: Vec<gpui::Subscription>,
+}
+
+impl EventEmitter<LoggedOut> for MainView {}
+
+impl MainView {
+    pub fn new(token: String, plugins: Arc<Registry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter: Arc<dyn dc_core::EventFilter> = plugins.clone();
+        let (client, mut notices) = runtime::handle().block_on(async move {
+            // Client::start spawns tasks, so it must run inside Tokio.
+            runtime::spawn(Client::start(token, "en-US", Some(filter))).await
+        });
+
+        let composer = cx.new(|cx| TextInput::new(cx, "Message"));
+        let subs = vec![
+            cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx)),
+            cx.observe(&composer, |this, composer, cx| {
+                if !composer.read(cx).text().is_empty() {
+                    this.maybe_send_typing(cx);
+                }
+            }),
+        ];
+
+        let list = ListState::new(0, ListAlignment::Bottom, px(800.));
+        let weak = cx.entity().downgrade();
+        list.set_scroll_handler(move |ev, _window, cx| {
+            if ev.visible_range.start == 0 && ev.count > 0 {
+                let _ = weak.update(cx, |this, cx| this.load_older(cx));
+            }
+        });
+
+        let mut tasks = Vec::new();
+
+        // Store changes → redraw.
+        let mut changes = client.store.subscribe();
+        tasks.push(cx.spawn(async move |this, cx| loop {
+            let change = match changes.recv().await {
+                Ok(c) => c,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Change::Ready,
+                Err(_) => return,
+            };
+            if this.update(cx, |this, cx| this.on_change(change, cx)).is_err() {
+                return;
+            }
+        }));
+
+        // Connection notices.
+        tasks.push(cx.spawn(async move |this, cx| {
+            while let Some(n) = notices.recv().await {
+                let ok = this.update(cx, |this, cx| match n {
+                    ClientNotice::Reconnecting => {
+                        this.reconnecting = true;
+                        cx.notify();
+                    }
+                    ClientNotice::LoggedOut(reason) => {
+                        tracing::warn!("logged out: {reason}");
+                        dc_core::auth::forget_token();
+                        cx.emit(LoggedOut);
+                    }
+                    ClientNotice::Dispatch(name, _) => {
+                        if name == "READY" || name == "RESUMED" {
+                            this.reconnecting = false;
+                            this.connecting = false;
+                            cx.notify();
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        }));
+
+        // Updates.
+        let settings = crate::config::Settings::load();
+        if settings.auto_update {
+            tasks.push(cx.spawn(async move |this, cx| {
+                let found = runtime::spawn(async {
+                    let http = reqwest::Client::new();
+                    let exe = std::env::current_exe().ok()?;
+                    dc_updater::cleanup(&exe);
+                    let up = dc_updater::check(&http, env!("CARGO_PKG_VERSION")).await.ok()??;
+                    dc_updater::download(&http, &up, &exe).await.ok()?;
+                    Some(up.version.to_string())
+                })
+                .await;
+                if let Some(v) = found {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_ready = Some(v);
+                        cx.notify();
+                    });
+                }
+            }));
+        }
+
+        window.focus(&composer.read(cx).focus_handle(cx));
+
+        Self {
+            client,
+            plugins,
+            guild: None,
+            channel: None,
+            list,
+            composer,
+            settings: None,
+            reply_to: None,
+            editing: None,
+            connecting: true,
+            reconnecting: false,
+            loading_older: HashSet::new(),
+            history_done: HashSet::new(),
+            last_typing: None,
+            update_ready: None,
+            _tasks: tasks,
+            _subs: subs,
+        }
+    }
+
+    fn on_change(&mut self, change: Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Messages(ch) if Some(ch) == self.channel => {
+                let n = self.message_count();
+                let old = self.list.item_count();
+                if n != old {
+                    // Keep position when older messages are prepended.
+                    self.list.splice(0..old, n);
+                }
+                self.mark_read(cx);
+            }
+            Change::Messages(_) => {}
+            Change::Ready | Change::Relationships => {
+                let s = self.client.store.read();
+                let blocked = s.relationships.iter().filter(|(_, t)| **t == 2).map(|(id, _)| *id).collect();
+                let me = s.me.as_ref().map(|u| u.id);
+                drop(s);
+                self.plugins.set_context(dc_plugins::EventCtx { blocked, me });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn message_count(&self) -> usize {
+        self.channel
+            .and_then(|ch| self.client.store.read().messages.get(&ch).map(|m| m.len()))
+            .unwrap_or(0)
+    }
+
+    fn select_guild(&mut self, guild: Option<Snowflake>, cx: &mut Context<Self>) {
+        self.guild = guild;
+        // Open the first readable text channel.
+        let first = guild.and_then(|g| {
+            let s = self.client.store.read();
+            s.guild_channels(g).into_iter().find(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement)).map(|c| c.id)
+        });
+        match first {
+            Some(ch) => self.select_channel(ch, cx),
+            None => {
+                self.channel = None;
+                self.list.reset(0);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_channel(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
+        self.channel = Some(ch);
+        self.reply_to = None;
+        self.editing = None;
+        let loaded = self.client.store.read().messages.contains_key(&ch);
+        self.list.reset(self.message_count());
+        if !loaded {
+            let rest = self.client.rest.clone();
+            let store = self.client.store.clone();
+            cx.spawn(async move |_, _| {
+                let r = runtime::spawn(async move { rest.messages(ch, None, 50).await }).await;
+                match r {
+                    Ok(msgs) => store.add_history(ch, msgs),
+                    Err(e) => tracing::warn!("history: {e}"),
+                }
+            })
+            .detach();
+        } else {
+            self.mark_read(cx);
+        }
+        cx.notify();
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        if self.loading_older.contains(&ch) || self.history_done.contains(&ch) {
+            return;
+        }
+        let Some(first) = self.client.store.read().messages.get(&ch).and_then(|m| m.front().map(|m| m.id)) else { return };
+        self.loading_older.insert(ch);
+        let rest = self.client.rest.clone();
+        let store = self.client.store.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.messages(ch, Some(first), 50).await }).await;
+            let done = matches!(&r, Ok(m) if m.len() < 50);
+            if let Ok(msgs) = r {
+                store.add_history(ch, msgs);
+            }
+            let _ = this.update(cx, |this, _| {
+                this.loading_older.remove(&ch);
+                if done {
+                    this.history_done.insert(ch);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn mark_read(&mut self, _cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let (last, unread) = {
+            let s = self.client.store.read();
+            let last = s.messages.get(&ch).and_then(|m| m.back().map(|m| m.id));
+            let unread = s.channels.get(&ch).map(|c| s.is_unread(c)).unwrap_or(false) || s.mentions.contains_key(&ch);
+            (last, unread)
+        };
+        let (Some(last), true) = (last, unread) else { return };
+        self.client.store.mark_read(ch, last);
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.ack(ch, last).await;
+        });
+    }
+
+    fn maybe_send_typing(&mut self, _cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        if !self.plugins.allow_typing() || self.editing.is_some() {
+            return;
+        }
+        if self.last_typing.is_some_and(|t| t.elapsed() < Duration::from_secs(8)) {
+            return;
+        }
+        self.last_typing = Some(Instant::now());
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.typing(ch).await;
+        });
+    }
+
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let Some(ch) = self.channel else { return };
+        let text = self.composer.read(cx).text();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.composer.update(cx, |c, cx| c.clear(cx));
+        self.last_typing = None;
+        let rest = self.client.rest.clone();
+
+        if let Some(id) = self.editing.take() {
+            runtime::handle().spawn(async move {
+                if let Err(e) = rest.edit_message(ch, id, &text).await {
+                    tracing::warn!("edit failed: {e}");
+                }
+            });
+            cx.notify();
+            return;
+        }
+
+        let mut out = Outgoing { content: text, reply_to: self.reply_to.take(), reply_mention: true };
+        if !self.plugins.before_send(&mut out) {
+            return;
+        }
+        runtime::handle().spawn(async move {
+            let r = rest.send_message(ch, &out.content, out.reply_to).await;
+            if let Err(e) = r {
+                tracing::warn!("send failed: {e}");
+            }
+        });
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, msg: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = Some(msg.id);
+        let content = msg.content.clone();
+        self.composer.update(cx, |c, cx| c.set_text(content, cx));
+        window.focus(&self.composer.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn toggle_reaction(&mut self, ch: Snowflake, msg: Snowflake, emoji: dc_core::Emoji, me: bool) {
+        let rest = self.client.rest.clone();
+        runtime::handle().spawn(async move {
+            let _ = rest.react(ch, msg, &emoji, !me).await;
+        });
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plugins = self.plugins.clone();
+        let view = cx.new(|cx| SettingsView::new(plugins, window, cx));
+        self._subs.push(cx.subscribe(&view, |this, _, ev: &crate::settings_view::Event, cx| match ev {
+            crate::settings_view::Event::Close => {
+                this.settings = None;
+                cx.notify();
+            }
+            crate::settings_view::Event::LogOut => {
+                dc_core::auth::forget_token();
+                this.client.gateway.close();
+                cx.emit(LoggedOut);
+            }
+        }));
+        self.settings = Some(view);
+        cx.notify();
+    }
+
+    // ── Rendering ───────────────────────────────────────────────────────────
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let s = self.client.store.read();
+        let home_selected = self.guild.is_none();
+        let dm_mentions: u32 = s.dms().iter().filter_map(|c| s.mentions.get(&c.id)).sum();
+        let guilds: Vec<AnyElement> = s
+            .guild_order
+            .iter()
+            .filter_map(|id| s.guilds.get(id))
+            .map(|g| {
+                let id = g.id;
+                let selected = self.guild == Some(id);
+                let unread = s.guild_channels(id).iter().any(|c| s.is_unread(c));
+                let mentions: u32 = s.channels.values().filter(|c| c.guild_id == Some(id)).filter_map(|c| s.mentions.get(&c.id)).sum();
+                let icon: AnyElement = match g.icon_url(96) {
+                    Some(url) => img(url).size_full().into_any_element(),
+                    None => div().text_color(c(t.text)).text_sm().child(ui::initials(&g.name)).into_any_element(),
+                };
+                rail_item(("guild", id.0), icon, selected, unread, mentions, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_guild(Some(id), cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let home_icon = div().text_color(c(t.header)).font_weight(FontWeight::BOLD).child("DM").into_any_element();
+        div()
+            .id("rail")
+            .w(px(72.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .py_3()
+            .bg(c(t.rail))
+            .overflow_y_scroll()
+            .child(
+                rail_item("home", home_icon, home_selected, false, dm_mentions, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.select_guild(None, cx))),
+            )
+            .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(c(t.border)))
+            .children(guilds)
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let s = self.client.store.read();
+        let title: SharedString = match self.guild.and_then(|g| s.guilds.get(&g)) {
+            Some(g) => g.name.clone().into(),
+            None => "Direct Messages".into(),
+        };
+        let show_hidden = self.plugins.is_enabled("ShowHiddenChannels");
+        let _ = show_hidden; // channel permission filtering lands with the permissions module
+        let rows: Vec<AnyElement> = match self.guild {
+            Some(g) => s
+                .guild_channels(g)
+                .into_iter()
+                .map(|ch| {
+                    let id = ch.id;
+                    let name = ch.name.clone().unwrap_or_default();
+                    match ch.kind {
+                        ChannelKind::Category => div()
+                            .pt_4()
+                            .px_2()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(t.muted))
+                            .child(name.to_uppercase())
+                            .into_any_element(),
+                        k if k.is_voice() => {
+                            let members: Vec<AnyElement> = s
+                                .voice_members(id)
+                                .into_iter()
+                                .map(|v| {
+                                    let user = s.users.get(&v.user_id);
+                                    let uname = user.map(|u| u.display_name().to_string()).unwrap_or_default();
+                                    let url = user.map(|u| u.avatar_url(32)).unwrap_or_default();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .pl_8()
+                                        .py(px(2.))
+                                        .text_sm()
+                                        .text_color(c(t.muted))
+                                        .child(ui::avatar(url, 20.))
+                                        .child(uname)
+                                        .when(v.self_mute || v.mute, |d| d.child("🔇"))
+                                        .when(v.self_stream, |d| d.child(live_badge(cx)))
+                                        .into_any_element()
+                                })
+                                .collect();
+                            div()
+                                .child(channel_row(("vc", id.0), format!("🔊 {name}"), false, false, 0, cx))
+                                .children(members)
+                                .into_any_element()
+                        }
+                        _ => {
+                            let selected = self.channel == Some(id);
+                            let unread = s.is_unread(ch);
+                            let mentions = s.mentions.get(&id).copied().unwrap_or(0);
+                            channel_row(("ch", id.0), format!("# {name}"), selected, unread, mentions, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx)))
+                                .into_any_element()
+                        }
+                    }
+                })
+                .collect(),
+            None => s
+                .dms()
+                .into_iter()
+                .map(|ch| {
+                    let id = ch.id;
+                    let users: Vec<_> = ch.recipient_ids.iter().filter_map(|u| s.users.get(u)).collect();
+                    let name = ch.name.clone().unwrap_or_else(|| users.iter().map(|u| u.display_name()).collect::<Vec<_>>().join(", "));
+                    let avatar = users.first().map(|u| u.avatar_url(64)).unwrap_or_default();
+                    let selected = self.channel == Some(id);
+                    let mentions = s.mentions.get(&id).copied().unwrap_or(0);
+                    div()
+                        .id(("dm", id.0))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_2()
+                        .py_1()
+                        .mx_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(c(t.selected)))
+                        .hover(|d| d.bg(c(t.hover)))
+                        .child(ui::avatar(avatar, 32.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(if selected || mentions > 0 { c(t.header) } else { c(t.muted) })
+                                .child(name),
+                        )
+                        .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx)))
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        let me = s.me.clone();
+        drop(s);
+        div()
+            .w(px(240.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(c(t.sidebar))
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.header))
+                    .truncate()
+                    .child(title),
+            )
+            .child(div().id("channels").flex_1().overflow_y_scroll().py_2().children(rows))
+            .child(self.render_user_panel(me, cx))
+    }
+
+    fn render_user_panel(&self, me: Option<dc_core::User>, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let (name, avatar) = me.map(|u| (u.display_name().to_string(), u.avatar_url(64))).unwrap_or_default();
+        div()
+            .h(px(56.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(c(t.rail.mix(t.sidebar, 0.5)))
+            .child(ui::avatar(avatar, 32.))
+            .child(div().flex_1().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
+            .child(
+                div()
+                    .id("open-settings")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(c(t.muted))
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child("⚙")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+    }
+
+    fn render_message(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let Some(ch) = self.channel else { return div().into_any_element() };
+        let (msg, grouped, content, reply_preview) = {
+            let s = self.client.store.read();
+            let Some(list) = s.messages.get(&ch) else { return div().into_any_element() };
+            let Some(m) = list.get(ix) else { return div().into_any_element() };
+            let grouped = format::continues(ix.checked_sub(1).and_then(|i| list.get(i)), m);
+            let content = format::resolve(&m.content, &s, m.guild_id.or_else(|| s.channels.get(&ch).and_then(|c| c.guild_id)));
+            let reply = m.referenced_message.as_ref().map(|r| {
+                let short: String = r.content.chars().take(80).collect();
+                format!("↪ {} {}", r.author.display_name(), format::resolve(&short, &s, None))
+            });
+            (m.clone(), grouped, content, reply)
+        };
+        let deco = self.plugins.decorate(&msg);
+        if deco.hidden {
+            return div().into_any_element();
+        }
+        let me = self.client.store.read().me.as_ref().map(|u| u.id);
+        let mine = me == Some(msg.author.id);
+        let click_actions = self.plugins.is_enabled("MessageClickActions");
+        let editing = self.editing == Some(msg.id);
+        let msg_for_edit = msg.clone();
+        let msg_id = msg.id;
+
+        let mut body = div().flex().flex_col().gap_1().min_w_0().flex_1();
+        if !grouped {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(msg.author.display_name().to_string()))
+                    .when(msg.author.bot, |d| d.child(div().px_1().rounded_sm().bg(c(t.accent)).text_xs().text_color(c(t.on_accent)).child("APP")))
+                    .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(msg.id))),
+            );
+        }
+        if !content.is_empty() {
+            body = body.child(render_content(&content, deco.deleted, msg.edited_timestamp.is_some(), cx));
+        }
+        if !deco.edit_history.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(c(t.muted))
+                    .children(deco.edit_history.iter().map(|old| div().line_through().child(old.clone()))),
+            );
+        }
+        for a in &msg.attachments {
+            let is_image = a.content_type.as_deref().is_some_and(|c| c.starts_with("image/"));
+            if is_image {
+                let (w, h) = fit(a.width.unwrap_or(400), a.height.unwrap_or(300), 400, 300);
+                let src = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
+                body = body.child(img(format!("{src}?width={w}&height={h}")).w(px(w as f32)).h(px(h as f32)).rounded_md());
+            } else {
+                let url = a.url.clone();
+                body = body.child(
+                    div()
+                        .id(("att", a.id.0))
+                        .flex()
+                        .gap_2()
+                        .p_3()
+                        .w(px(400.))
+                        .rounded_md()
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .cursor_pointer()
+                        .child(div().text_color(c(t.link)).truncate().child(a.filename.clone()))
+                        .child(div().text_xs().text_color(c(t.muted)).child(format::file_size(a.size)))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                );
+            }
+        }
+        for e in &msg.embeds {
+            body = body.child(render_embed(e, cx));
+        }
+        if !msg.reactions.is_empty() {
+            let reactions = msg.reactions.iter().enumerate().map(|(i, r)| {
+                let emoji = r.emoji.clone();
+                let me_reacted = r.me;
+                let label: AnyElement = match r.emoji.id {
+                    Some(eid) => img(format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=48")).size(px(16.)).into_any_element(),
+                    None => div().child(r.emoji.name.clone().unwrap_or_default()).into_any_element(),
+                };
+                div()
+                    .id(("react", msg.id.0.wrapping_add(i as u64)))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if me_reacted { ca(t.accent, 0.25) } else { c(t.surface).into() })
+                    .border_1()
+                    .border_color(if me_reacted { c(t.accent) } else { c(t.border) })
+                    .text_sm()
+                    .text_color(c(t.text))
+                    .child(label)
+                    .child(r.count.to_string())
+                    .on_click(cx.listener(move |this, _, _, _| this.toggle_reaction(ch, msg_id, emoji.clone(), me_reacted)))
+            });
+            body = body.child(div().flex().flex_wrap().gap_1().children(reactions));
+        }
+
+        let gutter: AnyElement = if grouped {
+            div().w(px(40.)).flex_none().into_any_element()
+        } else {
+            ui::avatar(msg.author.avatar_url(80), 40.).into_any_element()
+        };
+
+        let _ = window;
+        div()
+            .id(("msg", msg.id.0))
+            .flex()
+            .flex_col()
+            .px_4()
+            .when(!grouped, |d| d.mt_4())
+            .py(px(2.))
+            .when(editing, |d| d.bg(ca(t.accent, 0.08)))
+            .hover(|d| d.bg(c(t.hover)))
+            .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
+            .child(div().flex().gap_4().child(gutter).child(body))
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                if ev.click_count() == 2 {
+                    if mine && click_actions {
+                        this.start_edit(&msg_for_edit, window, cx);
+                    } else {
+                        this.reply_to = Some(msg_id);
+                        cx.notify();
+                    }
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let s = self.client.store.read();
+        let chan = self.channel.and_then(|c| s.channels.get(&c));
+        let title = chan
+            .map(|ch| match ch.kind {
+                k if k.is_dm() => {
+                    let names: Vec<&str> = ch.recipient_ids.iter().filter_map(|u| s.users.get(u)).map(|u| u.display_name()).collect();
+                    format!("@ {}", ch.name.clone().unwrap_or_else(|| names.join(", ")))
+                }
+                _ => format!("# {}", ch.name.clone().unwrap_or_default()),
+            })
+            .unwrap_or_default();
+        let topic = chan.and_then(|c| c.topic.clone()).unwrap_or_default();
+        let typing: Vec<String> = self
+            .channel
+            .and_then(|ch| s.typing.get(&ch))
+            .map(|v| {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                v.iter()
+                    .filter(|(u, ts)| now.saturating_sub(*ts) < 10 && Some(*u) != s.me.as_ref().map(|m| m.id))
+                    .filter_map(|(u, _)| s.users.get(u).map(|u| u.display_name().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reply_name = self.reply_to.and_then(|id| {
+            self.channel
+                .and_then(|ch| s.messages.get(&ch))
+                .and_then(|l| l.iter().find(|m| m.id == id))
+                .map(|m| m.author.display_name().to_string())
+        });
+        drop(s);
+
+        if self.channel.is_none() {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c(t.chat))
+                .text_color(c(t.muted))
+                .child(if self.connecting { "Connecting to Discord…" } else { "Pick a channel or conversation." })
+                .into_any_element();
+        }
+
+        let banner = |text: &str, color| div().px_4().py_1().text_sm().bg(color).text_color(gpui::white()).child(text.to_string());
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(c(t.chat))
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(title))
+                    .when(!topic.is_empty(), |d| d.child(div().flex_1().truncate().text_sm().text_color(c(t.muted)).child(topic))),
+            )
+            .when(self.reconnecting, |d| d.child(banner("Reconnecting…", c(t.warning))))
+            .when_some(self.update_ready.clone(), |d, v| {
+                d.child(banner(&format!("Driftcord {v} is ready. Restart to update."), c(t.success)))
+            })
+            .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_message(ix, window, cx))).flex_1().pb_2())
+            .child(
+                div()
+                    .px_4()
+                    .pb_6()
+                    .child(
+                        div()
+                            .h(px(18.))
+                            .text_xs()
+                            .text_color(c(t.muted))
+                            .child(match typing.len() {
+                                0 => String::new(),
+                                1 => format!("{} is typing…", typing[0]),
+                                2 => format!("{} and {} are typing…", typing[0], typing[1]),
+                                _ => "Several people are typing…".into(),
+                            }),
+                    )
+                    .when_some(reply_name, |d, name| {
+                        d.child(
+                            div()
+                                .id("cancel-reply")
+                                .flex()
+                                .justify_between()
+                                .px_3()
+                                .py_1()
+                                .rounded_t_md()
+                                .bg(c(t.surface))
+                                .text_sm()
+                                .text_color(c(t.muted))
+                                .child(format!("Replying to {name}"))
+                                .child("✕")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reply_to = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(self.editing.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("cancel-edit")
+                                .flex()
+                                .justify_between()
+                                .px_3()
+                                .py_1()
+                                .rounded_t_md()
+                                .bg(c(t.surface))
+                                .text_sm()
+                                .text_color(c(t.muted))
+                                .child("Editing message — Enter to save")
+                                .child("✕")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editing = None;
+                                    this.composer.update(cx, |c, cx| c.clear(cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(div().px_4().py_3().rounded_lg().bg(c(t.input)).child(self.composer.clone())),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for MainView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .size_full()
+            .flex()
+            .text_color(c(t.text))
+            .child(self.render_rail(cx))
+            .child(self.render_sidebar(cx))
+            .child(self.render_chat(cx))
+            .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
+    }
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let scale = (max_w as f32 / w.max(1) as f32).min(max_h as f32 / h.max(1) as f32).min(1.0);
+    (((w as f32) * scale).round().max(1.0) as u32, ((h as f32) * scale).round().max(1.0) as u32)
+}
+
+fn rail_item(
+    id: impl Into<gpui::ElementId>,
+    icon: AnyElement,
+    selected: bool,
+    unread: bool,
+    mentions: u32,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let t = tokens(cx);
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .flex()
+        .justify_center()
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(if selected { 4. } else { 18. }))
+                .w(px(4.))
+                .h(px(if selected { 40. } else if unread { 8. } else { 0. }))
+                .rounded_r_md()
+                .bg(c(t.header)),
+        )
+        .child(
+            div()
+                .size(px(48.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .bg(if selected { c(t.accent) } else { c(t.surface) })
+                .when(selected, |d| d.rounded_xl())
+                .when(!selected, |d| d.rounded_full())
+                .hover(|d| d.rounded_xl())
+                .child(icon),
+        )
+        .when(mentions > 0, |d| d.child(div().absolute().bottom_0().right(px(10.)).child(mention_pill(mentions, cx))))
+}
+
+fn channel_row(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    selected: bool,
+    unread: bool,
+    mentions: u32,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let t = tokens(cx);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .mx_2()
+        .px_2()
+        .py(px(5.))
+        .rounded_md()
+        .cursor_pointer()
+        .when(selected, |d| d.bg(c(t.selected)))
+        .hover(|d| d.bg(c(t.hover)))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_color(if selected || unread { c(t.header) } else { c(t.muted) })
+                .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(label),
+        )
+        .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn mention_pill(n: u32, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    div()
+        .px(px(5.))
+        .rounded_full()
+        .bg(c(t.danger))
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(gpui::white())
+        .child(if n > 99 { "99+".to_string() } else { n.to_string() })
+}
+
+fn live_badge(cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    div().px_1().rounded_sm().bg(c(t.danger)).text_xs().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("LIVE")
+}
+
+/// Content with code blocks shown in a monospace box.
+fn render_content(content: &str, deleted: bool, edited: bool, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let mut parts = div().flex().flex_col().gap_1().text_color(if deleted { c(t.danger) } else { c(t.text) });
+    let mut in_code = false;
+    for (i, chunk) in content.split("```").enumerate() {
+        if i > 0 {
+            in_code = !in_code;
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if in_code {
+            // Drop the language tag line.
+            let code = match chunk.split_once('\n') {
+                Some((first, rest)) if !first.contains(' ') && !first.is_empty() => rest,
+                _ => chunk,
+            };
+            parts = parts.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(c(t.rail))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .font_family("Consolas")
+                    .text_sm()
+                    .child(code.trim_end().to_string()),
+            );
+        } else {
+            parts = parts.child(div().child(chunk.trim_matches('\n').to_string()));
+        }
+    }
+    if edited {
+        parts = parts.child(div().text_xs().text_color(c(t.muted)).child("(edited)"));
+    }
+    parts.into_any_element()
+}
+
+fn render_embed(e: &dc_core::Embed, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let bar = e.color.map(dc_themes::Color).unwrap_or(t.border);
+    let mut inner = div().flex().flex_col().gap_1().p_3();
+    if let Some(title) = &e.title {
+        inner = inner.child(div().font_weight(FontWeight::SEMIBOLD).text_color(if e.url.is_some() { c(t.link) } else { c(t.header) }).child(title.clone()));
+    }
+    if let Some(d) = &e.description {
+        inner = inner.child(div().text_sm().text_color(c(t.text)).child(d.clone()));
+    }
+    for f in &e.fields {
+        inner = inner.child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(f.name.clone()))
+                .child(div().text_sm().child(f.value.clone())),
+        );
+    }
+    let image = e.image.as_ref().or(e.thumbnail.as_ref()).and_then(|m| m.proxy_url.clone().or_else(|| m.url.clone()));
+    if let Some(src) = image {
+        let m = e.image.as_ref().or(e.thumbnail.as_ref()).unwrap();
+        let (w, h) = fit(m.width.unwrap_or(400), m.height.unwrap_or(225), 400, 300);
+        inner = inner.child(img(src).w(px(w as f32)).h(px(h as f32)).rounded_md());
+    }
+    div()
+        .flex()
+        .max_w(px(520.))
+        .rounded_md()
+        .overflow_hidden()
+        .bg(c(t.surface))
+        .child(div().w(px(4.)).flex_none().bg(c(bar)))
+        .child(inner)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fit_keeps_aspect() {
+        assert_eq!(super::fit(800, 600, 400, 300), (400, 300));
+        assert_eq!(super::fit(100, 50, 400, 300), (100, 50));
+        assert_eq!(super::fit(1000, 2000, 400, 300), (150, 300));
+    }
+}

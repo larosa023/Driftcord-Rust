@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["app", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/larosa023/Driftcord-Rust"
+
+[workspace.dependencies]
+dc-core = { path = "crates/dc-core" }
+dc-voice = { path = "crates/dc-voice" }
+dc-themes = { path = "crates/dc-themes" }
+dc-plugins = { path = "crates/dc-plugins" }
+dc-updater = { path = "crates/dc-updater" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }
+thiserror = "2"
+tracing = "0.1"
+anyhow = "1"
+parking_lot = "0.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+# xattr 0.2 (pulled in by GPUI on Linux only) doesn't build with current libc.
+# Local copy with a one-line fix; unused on Windows.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }

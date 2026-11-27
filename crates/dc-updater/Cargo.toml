@@ -1,0 +1,15 @@
+[package]
+name = "dc-updater"
+description = "Self-updater using GitHub Releases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+semver = "1"
+sha2 = "0.10"
+hex = "0.4"

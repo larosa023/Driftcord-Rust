@@ -1,0 +1,44 @@
+name: Build
+
+# Every push builds a Windows test exe and attaches it to the workflow run as
+# an artifact. Nothing is published publicly from here.
+on:
+  push:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Test protocol crates
+        run: cargo test -p dc-core -p dc-themes -p dc-plugins -p dc-updater -p dc-voice
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Build release exe
+        run: cargo build --release -p driftcord
+      - name: Checksum
+        shell: bash
+        run: |
+          cp target/release/Driftcord.exe Driftcord.exe
+          sha256sum Driftcord.exe > Driftcord.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Driftcord-test-build-${{ github.sha }}
+          path: |
+            Driftcord.exe
+            Driftcord.exe.sha256
+          retention-days: 14

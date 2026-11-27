@@ -1,0 +1,507 @@
+//! In-memory state built from gateway events. The UI reads from here and
+//! redraws when it receives a [`Change`].
+
+use crate::model::*;
+use parking_lot::RwLock;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// Messages kept per channel in memory. Older history is re-fetched on scroll.
+pub const MESSAGE_CACHE: usize = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Ready,
+    Guilds,
+    Channels(Option<Snowflake>),
+    Messages(Snowflake),
+    Typing(Snowflake),
+    Voice(Option<Snowflake>),
+    Presence(Snowflake),
+    ReadState(Snowflake),
+    Relationships,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub me: Option<User>,
+    pub session_id: Option<String>,
+    pub guilds: HashMap<Snowflake, Guild>,
+    pub guild_order: Vec<Snowflake>,
+    pub channels: HashMap<Snowflake, Channel>,
+    pub users: HashMap<Snowflake, User>,
+    pub messages: HashMap<Snowflake, VecDeque<Message>>,
+    /// channel -> (user, unix secs started)
+    pub typing: HashMap<Snowflake, Vec<(Snowflake, u64)>>,
+    /// user -> voice state
+    pub voice: HashMap<Snowflake, VoiceState>,
+    pub presence: HashMap<Snowflake, Status>,
+    /// channel -> last read message id
+    pub read_states: HashMap<Snowflake, Snowflake>,
+    /// channel -> mention count
+    pub mentions: HashMap<Snowflake, u32>,
+    /// user id -> relationship type (1 friend, 2 blocked, 3 incoming, 4 outgoing)
+    pub relationships: HashMap<Snowflake, u8>,
+    /// Raw `user_settings_proto` and friends, kept for settings screens.
+    pub user_settings: Value,
+}
+
+impl State {
+    pub fn dms(&self) -> Vec<&Channel> {
+        let mut v: Vec<&Channel> = self.channels.values().filter(|c| c.kind.is_dm()).collect();
+        v.sort_by(|a, b| b.last_message_id.cmp(&a.last_message_id));
+        v
+    }
+
+    /// Channels of a guild sorted like Discord: uncategorized first, then each
+    /// category followed by its children; text before voice inside a group.
+    pub fn guild_channels(&self, guild: Snowflake) -> Vec<&Channel> {
+        let mut all: Vec<&Channel> = self
+            .channels
+            .values()
+            .filter(|c| c.guild_id == Some(guild) && !c.kind.is_thread())
+            .collect();
+        let key = |c: &Channel| (c.kind.is_voice(), c.position, c.id);
+        all.sort_by_key(|c| key(c));
+        let mut cats: Vec<&Channel> = all.iter().copied().filter(|c| c.kind == ChannelKind::Category).collect();
+        cats.sort_by_key(|c| (c.position, c.id));
+        let mut out: Vec<&Channel> = all.iter().copied().filter(|c| c.kind != ChannelKind::Category && c.parent_id.is_none()).collect();
+        for cat in cats {
+            out.push(cat);
+            out.extend(all.iter().copied().filter(|c| c.parent_id == Some(cat.id)));
+        }
+        out
+    }
+
+    pub fn is_unread(&self, channel: &Channel) -> bool {
+        match (channel.last_message_id, self.read_states.get(&channel.id)) {
+            (Some(last), Some(read)) => last > *read,
+            (Some(_), None) => !channel.kind.is_voice(),
+            _ => false,
+        }
+    }
+
+    pub fn voice_members(&self, channel: Snowflake) -> Vec<&VoiceState> {
+        self.voice.values().filter(|v| v.channel_id == Some(channel)).collect()
+    }
+
+    fn insert_channel(&mut self, mut c: Channel, guild: Option<Snowflake>) {
+        if c.guild_id.is_none() {
+            c.guild_id = guild;
+        }
+        for u in c.recipients.drain(..) {
+            if !c.recipient_ids.contains(&u.id) {
+                c.recipient_ids.push(u.id);
+            }
+            self.users.insert(u.id, u);
+        }
+        self.channels.insert(c.id, c);
+    }
+
+    fn insert_guild(&mut self, raw: Value) {
+        // Newer user-account payloads put name/icon under "properties".
+        let mut raw = raw;
+        if let Some(props) = raw.get("properties").cloned() {
+            if let (Some(obj), Some(p)) = (raw.as_object_mut(), props.as_object()) {
+                for (k, v) in p {
+                    obj.entry(k.clone()).or_insert(v.clone());
+                }
+            }
+        }
+        let Ok(mut g) = serde_json::from_value::<Guild>(raw.clone()) else { return };
+        for c in std::mem::take(&mut g.channels).into_iter().chain(std::mem::take(&mut g.threads)) {
+            self.insert_channel(c, Some(g.id));
+        }
+        if let Some(states) = raw["voice_states"].as_array() {
+            for vs in states {
+                if let Ok(mut v) = serde_json::from_value::<VoiceState>(vs.clone()) {
+                    v.guild_id = Some(g.id);
+                    self.voice.insert(v.user_id, v);
+                }
+            }
+        }
+        if !self.guild_order.contains(&g.id) {
+            self.guild_order.push(g.id);
+        }
+        self.guilds.insert(g.id, g);
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    state: Arc<RwLock<State>>,
+    tx: broadcast::Sender<Change>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        Self { state: Arc::default(), tx }
+    }
+}
+
+impl Store {
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, State> {
+        self.state.read()
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Change> {
+        self.tx.subscribe()
+    }
+    fn emit(&self, c: Change) {
+        let _ = self.tx.send(c);
+    }
+
+    /// Insert history fetched over REST (any order). Keeps the cache sorted oldest → newest.
+    pub fn add_history(&self, channel: Snowflake, msgs: Vec<Message>) {
+        {
+            let mut s = self.state.write();
+            for m in &msgs {
+                s.users.insert(m.author.id, m.author.clone());
+            }
+            let list = s.messages.entry(channel).or_default();
+            for m in msgs {
+                if !list.iter().any(|x| x.id == m.id) {
+                    list.push_back(m);
+                }
+            }
+            list.make_contiguous().sort_by_key(|m| m.id);
+        }
+        self.emit(Change::Messages(channel));
+    }
+
+    pub fn mark_read(&self, channel: Snowflake, message: Snowflake) {
+        {
+            let mut s = self.state.write();
+            s.read_states.insert(channel, message);
+            s.mentions.remove(&channel);
+        }
+        self.emit(Change::ReadState(channel));
+    }
+
+    /// Apply one gateway dispatch.
+    pub fn apply(&self, name: &str, d: &Value) {
+        let mut s = self.state.write();
+        let change = match name {
+            "READY" => {
+                *s = State::default();
+                s.me = serde_json::from_value(d["user"].clone()).ok();
+                s.session_id = d["session_id"].as_str().map(String::from);
+                for u in d["users"].as_array().into_iter().flatten() {
+                    if let Ok(u) = serde_json::from_value::<User>(u.clone()) {
+                        s.users.insert(u.id, u);
+                    }
+                }
+                for g in d["guilds"].as_array().into_iter().flatten() {
+                    s.insert_guild(g.clone());
+                }
+                // Respect the user's folder order when present.
+                if let Some(folders) = d["user_settings"]["guild_folders"].as_array() {
+                    let order: Vec<Snowflake> = folders
+                        .iter()
+                        .flat_map(|f| f["guild_ids"].as_array().cloned().unwrap_or_default())
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect();
+                    if !order.is_empty() {
+                        let mut rest: Vec<Snowflake> = s.guild_order.iter().copied().filter(|g| !order.contains(g)).collect();
+                        let mut new = order;
+                        new.append(&mut rest);
+                        s.guild_order = new;
+                    }
+                }
+                for c in d["private_channels"].as_array().into_iter().flatten() {
+                    if let Ok(c) = serde_json::from_value::<Channel>(c.clone()) {
+                        s.insert_channel(c, None);
+                    }
+                }
+                let entries = d["read_state"]["entries"].as_array().or_else(|| d["read_state"].as_array());
+                for r in entries.into_iter().flatten() {
+                    if let (Ok(ch), Ok(last)) = (
+                        serde_json::from_value::<Snowflake>(r["id"].clone()),
+                        serde_json::from_value::<Snowflake>(r["last_message_id"].clone()),
+                    ) {
+                        s.read_states.insert(ch, last);
+                        if let Some(n) = r["mention_count"].as_u64().filter(|n| *n > 0) {
+                            s.mentions.insert(ch, n as u32);
+                        }
+                    }
+                }
+                for r in d["relationships"].as_array().into_iter().flatten() {
+                    if let Ok(id) = serde_json::from_value::<Snowflake>(r["id"].clone()) {
+                        s.relationships.insert(id, r["type"].as_u64().unwrap_or(0) as u8);
+                        if let Ok(u) = serde_json::from_value::<User>(r["user"].clone()) {
+                            s.users.insert(u.id, u);
+                        }
+                    }
+                }
+                s.user_settings = d["user_settings"].clone();
+                Change::Ready
+            }
+            "READY_SUPPLEMENTAL" => {
+                for p in d["merged_presences"]["friends"].as_array().into_iter().flatten() {
+                    if let (Ok(id), Ok(st)) = (
+                        serde_json::from_value::<Snowflake>(p["user_id"].clone()),
+                        serde_json::from_value::<Status>(p["status"].clone()),
+                    ) {
+                        s.presence.insert(id, st);
+                    }
+                }
+                Change::Relationships
+            }
+            "GUILD_CREATE" | "GUILD_UPDATE" => {
+                if name == "GUILD_UPDATE" {
+                    if let Ok(g) = serde_json::from_value::<Guild>(d.clone()) {
+                        if let Some(old) = s.guilds.get_mut(&g.id) {
+                            old.name = g.name;
+                            old.icon = g.icon;
+                            old.roles = g.roles;
+                            old.emojis = g.emojis;
+                        }
+                    }
+                } else {
+                    s.insert_guild(d.clone());
+                }
+                Change::Guilds
+            }
+            "GUILD_DELETE" => {
+                if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
+                    s.guilds.remove(&id);
+                    s.guild_order.retain(|g| *g != id);
+                    s.channels.retain(|_, c| c.guild_id != Some(id));
+                }
+                Change::Guilds
+            }
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
+                let Ok(c) = serde_json::from_value::<Channel>(d.clone()) else { return };
+                let g = c.guild_id;
+                s.insert_channel(c, g);
+                Change::Channels(g)
+            }
+            "CHANNEL_DELETE" | "THREAD_DELETE" => {
+                let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) else { return };
+                let g = s.channels.remove(&id).and_then(|c| c.guild_id);
+                s.messages.remove(&id);
+                Change::Channels(g)
+            }
+            "MESSAGE_CREATE" => {
+                let Ok(m) = serde_json::from_value::<Message>(d.clone()) else { return };
+                let ch = m.channel_id;
+                let mine = s.me.as_ref().map(|u| u.id) == Some(m.author.id);
+                let mentions_me = s.me.as_ref().is_some_and(|me| m.mentions.iter().any(|u| u.id == me.id));
+                if let Some(c) = s.channels.get_mut(&ch) {
+                    c.last_message_id = Some(m.id);
+                }
+                if mine {
+                    s.read_states.insert(ch, m.id);
+                } else if mentions_me || s.channels.get(&ch).is_some_and(|c| c.kind.is_dm()) {
+                    *s.mentions.entry(ch).or_default() += 1;
+                }
+                s.users.insert(m.author.id, m.author.clone());
+                if let Some(t) = s.typing.get_mut(&ch) {
+                    t.retain(|(u, _)| *u != m.author.id);
+                }
+                // Only append to channels we've loaded; others are fetched on open.
+                if let Some(list) = s.messages.get_mut(&ch) {
+                    // Replace our optimistic copy if the nonce matches.
+                    if let Some(pos) = list.iter().position(|x| x.nonce.is_some() && x.nonce == m.nonce && x.id != m.id) {
+                        list.remove(pos);
+                    }
+                    if !list.iter().any(|x| x.id == m.id) {
+                        list.push_back(m);
+                    }
+                    while list.len() > MESSAGE_CACHE {
+                        list.pop_front();
+                    }
+                }
+                Change::Messages(ch)
+            }
+            "MESSAGE_UPDATE" => {
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) else { return };
+                if let Some(m) = s.messages.get_mut(&ch).and_then(|l| l.iter_mut().find(|m| m.id == id)) {
+                    // Partial update: overwrite only fields that are present.
+                    let mut cur = serde_json::to_value(&*m).unwrap_or_default();
+                    if let (Some(cur_obj), Some(new)) = (cur.as_object_mut(), d.as_object()) {
+                        for (k, v) in new {
+                            cur_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Ok(updated) = serde_json::from_value(cur) {
+                        *m = updated;
+                    }
+                }
+                Change::Messages(ch)
+            }
+            "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" => {
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                let ids: Vec<Snowflake> = if name == "MESSAGE_DELETE" {
+                    serde_json::from_value(d["id"].clone()).into_iter().collect()
+                } else {
+                    serde_json::from_value(d["ids"].clone()).unwrap_or_default()
+                };
+                if let Some(l) = s.messages.get_mut(&ch) {
+                    l.retain(|m| !ids.contains(&m.id));
+                }
+                Change::Messages(ch)
+            }
+            "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+                let add = name.ends_with("ADD");
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                let Ok(mid) = serde_json::from_value::<Snowflake>(d["message_id"].clone()) else { return };
+                let Ok(uid) = serde_json::from_value::<Snowflake>(d["user_id"].clone()) else { return };
+                let Ok(emoji) = serde_json::from_value::<Emoji>(d["emoji"].clone()) else { return };
+                let me = s.me.as_ref().map(|u| u.id) == Some(uid);
+                if let Some(m) = s.messages.get_mut(&ch).and_then(|l| l.iter_mut().find(|m| m.id == mid)) {
+                    let key = emoji.reaction_key();
+                    match m.reactions.iter().position(|r| r.emoji.reaction_key() == key) {
+                        Some(i) => {
+                            let r = &mut m.reactions[i];
+                            if add {
+                                r.count += 1;
+                                r.me |= me;
+                            } else {
+                                r.count = r.count.saturating_sub(1);
+                                if me {
+                                    r.me = false;
+                                }
+                                if r.count == 0 {
+                                    m.reactions.remove(i);
+                                }
+                            }
+                        }
+                        None if add => m.reactions.push(Reaction { emoji, count: 1, me }),
+                        None => {}
+                    }
+                }
+                Change::Messages(ch)
+            }
+            "TYPING_START" => {
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                let Ok(uid) = serde_json::from_value::<Snowflake>(d["user_id"].clone()) else { return };
+                let ts = d["timestamp"].as_u64().unwrap_or(0);
+                if let Ok(u) = serde_json::from_value::<User>(d["member"]["user"].clone()) {
+                    s.users.insert(u.id, u);
+                }
+                let list = s.typing.entry(ch).or_default();
+                list.retain(|(u, _)| *u != uid);
+                list.push((uid, ts));
+                Change::Typing(ch)
+            }
+            "VOICE_STATE_UPDATE" => {
+                let Ok(v) = serde_json::from_value::<VoiceState>(d.clone()) else { return };
+                let g = v.guild_id;
+                if v.channel_id.is_none() {
+                    s.voice.remove(&v.user_id);
+                } else {
+                    s.voice.insert(v.user_id, v);
+                }
+                Change::Voice(g)
+            }
+            "PRESENCE_UPDATE" => {
+                let Ok(uid) = serde_json::from_value::<Snowflake>(d["user"]["id"].clone()) else { return };
+                if let Ok(st) = serde_json::from_value::<Status>(d["status"].clone()) {
+                    s.presence.insert(uid, st);
+                }
+                Change::Presence(uid)
+            }
+            "MESSAGE_ACK" => {
+                let Ok(ch) = serde_json::from_value::<Snowflake>(d["channel_id"].clone()) else { return };
+                if let Ok(mid) = serde_json::from_value::<Snowflake>(d["message_id"].clone()) {
+                    s.read_states.insert(ch, mid);
+                }
+                s.mentions.remove(&ch);
+                Change::ReadState(ch)
+            }
+            "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {
+                if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
+                    s.relationships.insert(id, d["type"].as_u64().unwrap_or(0) as u8);
+                    if let Ok(u) = serde_json::from_value::<User>(d["user"].clone()) {
+                        s.users.insert(u.id, u);
+                    }
+                }
+                Change::Relationships
+            }
+            "RELATIONSHIP_REMOVE" => {
+                if let Ok(id) = serde_json::from_value::<Snowflake>(d["id"].clone()) {
+                    s.relationships.remove(&id);
+                }
+                Change::Relationships
+            }
+            _ => return,
+        };
+        drop(s);
+        self.emit(change);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ready(store: &Store) {
+        store.apply(
+            "READY",
+            &json!({
+                "session_id": "abc",
+                "user": { "id": "1", "username": "me" },
+                "users": [{ "id": "2", "username": "friend" }],
+                "guilds": [{
+                    "id": "10",
+                    "properties": { "name": "Home", "icon": null },
+                    "channels": [
+                        { "id": "100", "type": 4, "name": "Text", "position": 0 },
+                        { "id": "101", "type": 0, "name": "general", "position": 0, "parent_id": "100", "last_message_id": "500" },
+                        { "id": "102", "type": 2, "name": "Lounge", "position": 1, "parent_id": "100" },
+                        { "id": "103", "type": 0, "name": "rules", "position": 0 }
+                    ]
+                }],
+                "private_channels": [{ "id": "200", "type": 1, "recipient_ids": ["2"], "last_message_id": "600" }],
+                "read_state": { "entries": [{ "id": "101", "last_message_id": "400", "mention_count": 2 }] }
+            }),
+        );
+    }
+
+    #[test]
+    fn ready_builds_state() {
+        let st = Store::default();
+        ready(&st);
+        let s = st.read();
+        assert_eq!(s.guilds[&Snowflake(10)].name, "Home");
+        let order: Vec<u64> = s.guild_channels(Snowflake(10)).iter().map(|c| c.id.0).collect();
+        assert_eq!(order, vec![103, 100, 101, 102]);
+        assert!(s.is_unread(&s.channels[&Snowflake(101)]));
+        assert_eq!(s.mentions[&Snowflake(101)], 2);
+        assert_eq!(s.dms().len(), 1);
+    }
+
+    #[test]
+    fn messages_and_reactions() {
+        let st = Store::default();
+        ready(&st);
+        st.add_history(Snowflake(101), vec![]);
+        st.apply("MESSAGE_CREATE", &json!({ "id": "700", "channel_id": "101", "author": { "id": "2", "username": "friend" }, "content": "yo" }));
+        st.apply("MESSAGE_REACTION_ADD", &json!({ "channel_id": "101", "message_id": "700", "user_id": "1", "emoji": { "name": "👍" } }));
+        st.apply("MESSAGE_UPDATE", &json!({ "id": "700", "channel_id": "101", "content": "yo!" }));
+        {
+            let s = st.read();
+            let m = &s.messages[&Snowflake(101)][0];
+            assert_eq!(m.content, "yo!");
+            assert_eq!(m.reactions[0].count, 1);
+            assert!(m.reactions[0].me);
+        }
+        st.apply("MESSAGE_DELETE", &json!({ "id": "700", "channel_id": "101" }));
+        assert!(st.read().messages[&Snowflake(101)].is_empty());
+    }
+
+    #[test]
+    fn voice_states_track_join_leave() {
+        let st = Store::default();
+        ready(&st);
+        st.apply("VOICE_STATE_UPDATE", &json!({ "guild_id": "10", "channel_id": "102", "user_id": "2", "session_id": "x" }));
+        assert_eq!(st.read().voice_members(Snowflake(102)).len(), 1);
+        st.apply("VOICE_STATE_UPDATE", &json!({ "guild_id": "10", "channel_id": null, "user_id": "2", "session_id": "x" }));
+        assert!(st.read().voice_members(Snowflake(102)).is_empty());
+    }
+}

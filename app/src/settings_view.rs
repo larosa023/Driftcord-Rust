@@ -1,0 +1,295 @@
+//! Settings: themes, plugins, updates, account.
+
+use crate::config::Settings;
+use crate::theme::{c, tokens, ActiveTheme};
+use crate::ui;
+use dc_plugins::Registry;
+use gpui::{div, prelude::*, px, Context, EventEmitter, FontWeight, PathPromptOptions, SharedString, Window};
+use std::sync::Arc;
+
+pub enum Event {
+    Close,
+    LogOut,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Appearance,
+    Plugins,
+    Updates,
+    Account,
+}
+
+pub struct SettingsView {
+    plugins: Arc<Registry>,
+    tab: Tab,
+    settings: Settings,
+    notice: Option<SharedString>,
+}
+
+impl EventEmitter<Event> for SettingsView {}
+
+impl SettingsView {
+    pub fn new(plugins: Arc<Registry>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self { plugins, tab: Tab::Appearance, settings: Settings::load(), notice: None }
+    }
+
+    fn set_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        self.settings.theme = id.clone();
+        self.settings.save();
+        ActiveTheme::set(cx, &id, self.settings.accent.as_deref());
+        cx.notify();
+    }
+
+    fn import_vencord(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        let plugins = self.plugins.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let msg = match std::fs::read_to_string(&path) {
+                Ok(text) => match plugins.import_vencord(&text) {
+                    Ok(n) => format!("Imported settings for {n} plugins."),
+                    Err(e) => e,
+                },
+                Err(e) => format!("Couldn't read that file: {e}"),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(msg.into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let active = cx.global::<ActiveTheme>().id.clone();
+        let themes = cx.global::<ActiveTheme>().themes.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Themes", cx))
+            .child(
+                div().flex().flex_wrap().gap_3().children(themes.into_iter().map(|th| {
+                    let p = th.palette;
+                    let selected = th.id == active;
+                    let id = th.id.clone();
+                    div()
+                        .id(SharedString::from(format!("theme-{}", th.id)))
+                        .w(px(180.))
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .border_2()
+                        .border_color(if selected { c(t.accent) } else { c(t.border) })
+                        .child(
+                            div()
+                                .h(px(64.))
+                                .flex()
+                                .child(div().w(px(24.)).bg(c(p.base0)))
+                                .child(div().w(px(50.)).bg(c(p.base1)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .bg(c(p.base2))
+                                        .p_2()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().h(px(6.)).w(px(60.)).rounded_sm().bg(c(p.header)))
+                                        .child(div().h(px(6.)).w(px(40.)).rounded_sm().bg(c(p.muted)))
+                                        .child(div().h(px(6.)).w(px(30.)).rounded_sm().bg(c(p.accent))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .bg(c(t.surface))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(th.name.clone()))
+                                .child(div().text_xs().text_color(c(t.muted)).truncate().child(th.note.clone())),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_theme(id.clone(), cx)))
+                })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(c(t.muted))
+                    .child(format!("Add your own: drop a theme .json file into {}", crate::config::themes_dir().display())),
+            )
+    }
+
+    fn render_plugins(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let master = self.plugins.master();
+        let mut list = self.plugins.list();
+        list.sort_by_key(|(m, _)| m.name);
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Plugins", cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.surface))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child("Enable plugins"))
+                            .child(div().text_sm().text_color(c(t.muted)).child("Master switch. Turning this off disables every plugin.")),
+                    )
+                    .child(ui::toggle("master", master, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.plugins.set_master(!master);
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .child(ui::button("import", "Import Vencord / Equicord settings", cx).on_click(cx.listener(|this, _, _, cx| this.import_vencord(cx))))
+                    .children(self.notice.clone().map(|n| div().text_sm().text_color(c(t.muted)).child(n))),
+            )
+            .child(div().flex().flex_col().gap_1().children(list.into_iter().map(|(meta, on)| {
+                let id = meta.id;
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.surface))
+                    .when(!master, |d| d.opacity(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(meta.name))
+                            .child(div().text_sm().text_color(c(t.muted)).child(meta.description)),
+                    )
+                    .child(ui::toggle(SharedString::from(format!("p-{id}")), on, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        if this.plugins.master() {
+                            this.plugins.set_enabled(id, !on);
+                            cx.notify();
+                        }
+                    })))
+            })))
+    }
+
+    fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let auto = self.settings.auto_update;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Updates", cx))
+            .child(div().text_color(c(t.text)).child(format!("Driftcord {}", env!("CARGO_PKG_VERSION"))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.surface))
+                    .child(div().text_color(c(t.header)).child("Download updates automatically"))
+                    .child(ui::toggle("auto-update", auto, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.auto_update = !auto;
+                        this.settings.save();
+                        cx.notify();
+                    }))),
+            )
+    }
+
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("My Account", cx))
+            .child(ui::button("logout", "Log Out", cx).w(px(160.)).on_click(cx.listener(|_, _, _, cx| cx.emit(Event::LogOut))))
+    }
+}
+
+fn section_title(text: &'static str, cx: &gpui::App) -> impl IntoElement {
+    let t = tokens(cx);
+    div().text_xl().font_weight(FontWeight::BOLD).text_color(c(t.header)).child(text)
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Account, "My Account")];
+        let content = match self.tab {
+            Tab::Appearance => self.render_appearance(cx).into_any_element(),
+            Tab::Plugins => self.render_plugins(cx).into_any_element(),
+            Tab::Updates => self.render_updates(cx).into_any_element(),
+            Tab::Account => self.render_account(cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .bg(c(t.chat))
+            .child(
+                div()
+                    .w(px(220.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .bg(c(t.sidebar))
+                    .child(div().px_2().pb_2().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).child("SETTINGS"))
+                    .children(tabs.into_iter().map(|(tab, name)| {
+                        let selected = self.tab == tab;
+                        div()
+                            .id(name)
+                            .px_2()
+                            .py(px(6.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(if selected { c(t.header) } else { c(t.muted) })
+                            .when(selected, |d| d.bg(c(t.selected)))
+                            .hover(|d| d.bg(c(t.hover)))
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tab = tab;
+                                this.notice = None;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().id("settings-body").flex_1().h_full().overflow_y_scroll().p_8().child(content))
+            .child(
+                div().p_4().child(
+                    div()
+                        .id("close-settings")
+                        .size(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(c(t.muted))
+                        .text_color(c(t.muted))
+                        .cursor_pointer()
+                        .child("✕")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close))),
+                ),
+            )
+    }
+}

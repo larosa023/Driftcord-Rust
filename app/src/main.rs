@@ -1,0 +1,102 @@
+// No console window on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod config;
+mod format;
+mod http;
+mod input;
+mod login;
+mod main_view;
+mod runtime;
+mod settings_view;
+mod theme;
+mod ui;
+
+use gpui::{
+    actions, div, prelude::*, px, size, App, Application, Bounds, Context, Entity, KeyBinding, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
+};
+use login::{LoggedIn, LoginView};
+use main_view::{LoggedOut, MainView};
+use std::sync::Arc;
+
+actions!(driftcord, [Quit]);
+
+enum Screen {
+    Starting,
+    Login(Entity<LoginView>),
+    Main(Entity<MainView>),
+}
+
+struct Root {
+    screen: Screen,
+    plugins: Arc<dc_plugins::Registry>,
+    _sub: Option<gpui::Subscription>,
+}
+
+impl Root {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let plugins = dc_plugins::Registry::new(Some(config::plugins_file()));
+        let mut this = Self { screen: Screen::Starting, plugins, _sub: None };
+        match dc_core::auth::load_token() {
+            Some(token) => this.show_main(token, window, cx),
+            None => this.show_login(window, cx),
+        }
+        this
+    }
+
+    fn show_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| LoginView::new(window, cx));
+        self._sub = Some(cx.subscribe_in(&view, window, |this, _, ev: &LoggedIn, window, cx| {
+            this.show_main(ev.0.clone(), window, cx);
+        }));
+        self.screen = Screen::Login(view);
+        cx.notify();
+    }
+
+    fn show_main(&mut self, token: String, window: &mut Window, cx: &mut Context<Self>) {
+        let plugins = self.plugins.clone();
+        let view = cx.new(|cx| MainView::new(token, plugins, window, cx));
+        self._sub = Some(cx.subscribe_in(&view, window, |this, _, _: &LoggedOut, window, cx| {
+            this.show_login(window, cx);
+        }));
+        self.screen = Screen::Main(view);
+        cx.notify();
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::tokens(cx);
+        let body = match &self.screen {
+            Screen::Starting => div().into_any_element(),
+            Screen::Login(v) => v.clone().into_any_element(),
+            Screen::Main(v) => v.clone().into_any_element(),
+        };
+        div().size_full().bg(theme::c(t.chat)).font_family("Segoe UI").text_size(px(15.)).child(body)
+    }
+}
+
+fn main() {
+    let settings = config::Settings::load();
+
+    Application::new().with_http_client(http::ImageHttp::new()).run(move |cx: &mut App| {
+        cx.set_global(theme::ActiveTheme::load(&settings.theme, settings.accent.as_deref()));
+        input::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some("Driftcord".into()), ..Default::default() }),
+                window_min_size: Some(size(px(940.), px(500.))),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Root::new(window, cx)),
+        )
+        .expect("open window");
+        cx.activate(true);
+    });
+}

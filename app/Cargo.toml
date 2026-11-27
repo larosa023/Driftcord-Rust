@@ -1,0 +1,30 @@
+[package]
+name = "driftcord"
+description = "Driftcord-Rust: a native Discord client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Driftcord"
+path = "src/main.rs"
+
+[dependencies]
+dc-core.workspace = true
+dc-themes.workspace = true
+dc-plugins.workspace = true
+dc-updater.workspace = true
+dc-voice.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+gpui = "0.2.2"
+futures = "0.3"
+reqwest.workspace = true
+qrcode = { version = "0.14", default-features = false }
+dirs = "6"
+parking_lot.workspace = true
+unicode-segmentation = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

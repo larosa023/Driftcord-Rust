@@ -1,0 +1,40 @@
+name: Release
+
+# The single public release. Run by hand (Actions → Release → Run workflow)
+# only when the full feature set in docs/design.md is done.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.0.0 (must match Cargo.toml)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Check version matches
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "$v" = "${{ inputs.version }}" ] || { echo "Cargo.toml has $v"; exit 1; }
+      - run: cargo build --release -p driftcord
+      - name: Package
+        shell: bash
+        run: |
+          cp target/release/Driftcord.exe Driftcord.exe
+          sha256sum Driftcord.exe > Driftcord.exe.sha256
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ inputs.version }}" Driftcord.exe Driftcord.exe.sha256 \
+            --title "Driftcord-Rust v${{ inputs.version }}" \
+            --notes "Native Rust Discord client for Windows 10/11. Download **Driftcord.exe** and run it; it updates itself. Windows may show a SmartScreen warning because the app isn't code-signed: click **More info → Run anyway**. Not affiliated with Discord. Third-party clients are against Discord's Terms of Service; use at your own risk."

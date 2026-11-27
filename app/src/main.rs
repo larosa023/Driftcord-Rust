@@ -4,6 +4,7 @@
 mod captcha;
 mod config;
 mod desktop;
+mod emoji;
 mod format;
 mod http;
 mod input;

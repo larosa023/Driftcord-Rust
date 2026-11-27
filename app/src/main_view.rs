@@ -71,6 +71,9 @@ pub struct MainView {
     search: Entity<TextInput>,
     results: Option<(String, Option<Vec<Message>>)>,
     window_active: bool,
+    /// Emoji picker: None = closed; Some(None) = for the composer; Some(Some(msg)) = react to msg.
+    emoji_for: Option<Option<Snowflake>>,
+    revealed: HashSet<Snowflake>,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -216,6 +219,8 @@ impl MainView {
             search,
             results: None,
             window_active: true,
+            emoji_for: None,
+            revealed: HashSet::new(),
             profile: None,
             _voice_ticker: None,
             _tasks: tasks,
@@ -817,6 +822,93 @@ impl MainView {
                     .children(posts),
             )
             .into_any_element()
+    }
+
+    fn pick_emoji(&mut self, text: String, emoji: dc_core::Emoji, window: &mut Window, cx: &mut Context<Self>) {
+        match self.emoji_for.take() {
+            Some(Some(msg)) => {
+                if let Some(ch) = self.channel {
+                    self.toggle_reaction(ch, msg, emoji, false);
+                }
+            }
+            _ => {
+                self.composer.update(cx, |c, cx| c.insert(&text, cx));
+                window.focus(&self.composer.read(cx).focus_handle(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        self.emoji_for?;
+        let s = self.client.store.read();
+        // This server's emoji first, then every other server's.
+        let mut custom: Vec<dc_core::Emoji> = Vec::new();
+        let order: Vec<Snowflake> = self.guild.into_iter().chain(s.guild_order.iter().copied().filter(|g| Some(*g) != self.guild)).collect();
+        for g in order {
+            if let Some(guild) = s.guilds.get(&g) {
+                custom.extend(guild.emojis.iter().filter(|e| e.id.is_some()).cloned());
+            }
+        }
+        drop(s);
+        custom.truncate(300);
+        let cell = |id: gpui::ElementId| {
+            div().id(id).size(px(36.)).flex().items_center().justify_center().rounded_md().cursor_pointer().hover(|d| d.bg(c(t.hover)))
+        };
+        let custom_cells = custom.into_iter().enumerate().map(|(i, e)| {
+            let id = e.id.map(|x| x.0).unwrap_or(0);
+            let tag = crate::emoji::custom_tag(e.name.as_deref().unwrap_or("_"), id, e.animated);
+            cell(("cemoji", i).into())
+                .child(img(crate::emoji::custom_url(id, e.animated, 48)).size(px(26.)))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_emoji(tag.clone(), e.clone(), window, cx)))
+        });
+        let unicode_cells = crate::emoji::COMMON.iter().enumerate().map(|(i, ch)| {
+            let e = dc_core::Emoji { id: None, name: Some(ch.to_string()), animated: false };
+            cell(("uemoji", i).into())
+                .text_xl()
+                .child(ch.to_string())
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_emoji(e.name.clone().unwrap_or_default(), e.clone(), window, cx)))
+        });
+        Some(
+            div()
+                .id("emoji-backdrop")
+                .absolute()
+                .size_full()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.emoji_for = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("emoji-picker")
+                        .absolute()
+                        .right(px(260.))
+                        .bottom(px(90.))
+                        .w(px(420.))
+                        .h(px(400.))
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("emoji-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p_2()
+                                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).p_1().child("SERVER EMOJI"))
+                                .child(div().flex().flex_wrap().children(custom_cells))
+                                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).p_1().child("EMOJI"))
+                                .child(div().flex().flex_wrap().children(unicode_cells)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_members(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1830,8 +1922,24 @@ impl MainView {
                     .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(msg.id))),
             );
         }
-        if !blocks.is_empty() {
-            body = body.child(render_blocks(msg.id, &blocks, deco.deleted, msg.edited_timestamp.is_some(), cx));
+        if let Some(big) = crate::emoji::jumbo(&msg.content) {
+            body = body.child(div().flex().flex_wrap().gap_1().children(
+                big.into_iter().map(|(id, anim)| img(crate::emoji::custom_url(id, anim, 96)).size(px(48.))),
+            ));
+        } else if !blocks.is_empty() {
+            let revealed = self.revealed.contains(&msg.id);
+            let has_spoiler = msg.content.contains("||");
+            body = body.child(
+                div()
+                    .id(("content", msg.id.0))
+                    .child(render_blocks(msg.id, &blocks, deco.deleted, msg.edited_timestamp.is_some(), revealed, cx))
+                    .when(has_spoiler && !revealed, |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.revealed.insert(msg_id);
+                            cx.notify();
+                        }))
+                    }),
+            );
         }
         if !deco.edit_history.is_empty() {
             body = body.child(
@@ -1899,6 +2007,21 @@ impl MainView {
             body = body.child(div().flex().flex_wrap().gap_1().children(reactions));
         }
 
+        let react_btn = div()
+            .id(("addreact", msg.id.0))
+            .invisible()
+            .group_hover("msg-row", |s| s.visible())
+            .px_2()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(c(t.muted))
+            .bg(c(t.surface))
+            .child("＋😀")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.emoji_for = Some(Some(msg_id));
+                cx.notify();
+            }));
         let gutter: AnyElement = if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
@@ -1922,7 +2045,8 @@ impl MainView {
             .when(editing, |d| d.bg(ca(t.accent, 0.08)))
             .hover(|d| d.bg(c(t.hover)))
             .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
-            .child(div().flex().gap_4().child(gutter).child(body))
+            .group("msg-row")
+            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().child(react_btn)))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 if ev.click_count() == 2 {
                     if mine && click_actions {
@@ -2151,7 +2275,18 @@ impl MainView {
                                     .child("+")
                                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
                             )
-                            .child(div().flex_1().child(self.composer.clone())),
+                            .child(div().flex_1().child(self.composer.clone()))
+                            .child(
+                                div()
+                                    .id("emoji-btn")
+                                    .cursor_pointer()
+                                    .text_lg()
+                                    .child("😀")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emoji_for = if this.emoji_for.is_some() { None } else { Some(None) };
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2173,6 +2308,7 @@ impl Render for MainView {
             })
             .children(self.render_side_results(cx).or_else(|| self.render_members(cx)))
             .children(self.render_picker(cx))
+            .children(self.render_emoji_picker(cx))
             .children(self.render_profile(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }
@@ -2330,10 +2466,16 @@ fn highlight(fmt: u16, t: &dc_themes::Tokens) -> gpui::HighlightStyle {
     h
 }
 
-fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, cx: &App) -> AnyElement {
+fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, revealed: bool, cx: &App) -> AnyElement {
     let t = tokens(cx);
-    let styled = gpui::StyledText::new(inline.text.clone())
-        .with_highlights(inline.spans.iter().map(|(r, f)| (r.clone(), highlight(*f, &t))));
+    let styled = gpui::StyledText::new(inline.text.clone()).with_highlights(inline.spans.iter().map(|(r, f)| {
+        let mut h = highlight(*f, &t);
+        // Hidden spoilers: text the same color as its background until clicked.
+        if f & crate::markdown::SPOILER != 0 && !revealed {
+            h.color = Some(c(t.surface).into());
+        }
+        (r.clone(), h)
+    }));
     if inline.links.is_empty() {
         return div().child(styled).into_any_element();
     }
@@ -2344,15 +2486,15 @@ fn render_inline(id: (&'static str, u64), inline: &crate::markdown::Inline, cx: 
 }
 
 /// Message body: paragraphs, quotes, headings, lists and code blocks.
-fn render_blocks(msg: Snowflake, blocks: &[crate::markdown::Block], deleted: bool, edited: bool, cx: &App) -> AnyElement {
+fn render_blocks(msg: Snowflake, blocks: &[crate::markdown::Block], deleted: bool, edited: bool, revealed: bool, cx: &App) -> AnyElement {
     use crate::markdown::Block;
     let t = tokens(cx);
     let mut parts = div().flex().flex_col().gap_1().text_color(if deleted { c(t.danger) } else { c(t.text) });
     for (i, b) in blocks.iter().enumerate() {
         let id = ("md", msg.0.wrapping_mul(64).wrapping_add(i as u64));
         parts = parts.child(match b {
-            Block::Paragraph(inl) => render_inline(id, inl, cx),
-            Block::Quote(inl) => div().flex().gap_2().child(div().w(px(4.)).rounded_sm().bg(c(t.border))).child(render_inline(id, inl, cx)).into_any_element(),
+            Block::Paragraph(inl) => render_inline(id, inl, revealed, cx),
+            Block::Quote(inl) => div().flex().gap_2().child(div().w(px(4.)).rounded_sm().bg(c(t.border))).child(render_inline(id, inl, revealed, cx)).into_any_element(),
             Block::Heading(level, inl) => {
                 let d = div().font_weight(FontWeight::BOLD).text_color(c(t.header));
                 match level {
@@ -2360,11 +2502,11 @@ fn render_blocks(msg: Snowflake, blocks: &[crate::markdown::Block], deleted: boo
                     2 => d.text_xl(),
                     _ => d.text_lg(),
                 }
-                .child(render_inline(id, inl, cx))
+                .child(render_inline(id, inl, revealed, cx))
                 .into_any_element()
             }
-            Block::Subtext(inl) => div().text_xs().text_color(c(t.muted)).child(render_inline(id, inl, cx)).into_any_element(),
-            Block::ListItem(inl) => div().flex().gap_2().child("•").child(render_inline(id, inl, cx)).into_any_element(),
+            Block::Subtext(inl) => div().text_xs().text_color(c(t.muted)).child(render_inline(id, inl, revealed, cx)).into_any_element(),
+            Block::ListItem(inl) => div().flex().gap_2().child("•").child(render_inline(id, inl, revealed, cx)).into_any_element(),
             Block::Code { code, .. } => div()
                 .p_2()
                 .rounded_md()

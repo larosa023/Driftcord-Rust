@@ -648,6 +648,16 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Insert text at the cursor (replacing any selection).
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let r = self.selected_range.clone();
+        self.content = (self.content[..r.start].to_owned() + text + &self.content[r.end..]).into();
+        let pos = r.start + text.len();
+        self.selected_range = pos..pos;
+        self.marked_range = None;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.reset();
         cx.notify();

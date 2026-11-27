@@ -20,9 +20,11 @@ The single public release is cut when every box is checked.
 ## To do
 - [x] Captcha window (WebView2 + hCaptcha) for password login
 - [x] Markdown: bold, italic, underline, strikethrough, spoilers, inline code, code blocks, quotes, headings, subtext, lists, links and masked links, mentions
-- [ ] Custom emoji shown as images inline; spoiler click-to-reveal
+- [x] Spoiler click-to-reveal, big custom emoji for emoji-only messages
+- [ ] Custom emoji as images inside sentences
 - [x] File uploads (button and drag-and-drop)
-- [ ] Multi-line composer, emoji/GIF/sticker pickers, paste images, mentions autocomplete, slash commands
+- [x] Emoji picker (server + common emoji) for messages and reactions
+- [ ] Multi-line composer, GIF/sticker pickers, paste images, mentions autocomplete, slash commands
 - [x] Permissions (hide unreadable channels; ShowHiddenChannels plugin), server nicknames, role colors
 - [x] Member list (live, with role groups and presence), profile cards with bio and Message button
 - [x] Threads under channels, forum post lists, pinned messages, message search, Friends page (online/all/pending/blocked, accept/ignore), desktop notifications for DMs and mentions

@@ -56,6 +56,10 @@ pub struct State {
     pub user_settings: Value,
     /// guild → our role ids
     pub my_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    /// user → platforms they're online on ("desktop", "mobile", "web")
+    pub client_status: HashMap<Snowflake, Vec<String>>,
+    /// user → when you became friends (ISO 8601)
+    pub friends_since: HashMap<Snowflake, String>,
     /// guild → member list rows (from GUILD_MEMBER_LIST_UPDATE)
     pub member_lists: HashMap<Snowflake, Vec<Option<ListItem>>>,
 }
@@ -330,6 +334,9 @@ impl Store {
                 for r in d["relationships"].as_array().into_iter().flatten() {
                     if let Ok(id) = serde_json::from_value::<Snowflake>(r["id"].clone()) {
                         s.relationships.insert(id, r["type"].as_u64().unwrap_or(0) as u8);
+                        if let Some(since) = r["since"].as_str() {
+                            s.friends_since.insert(id, since.to_string());
+                        }
                         if let Ok(u) = serde_json::from_value::<User>(r["user"].clone()) {
                             s.users.insert(u.id, u);
                         }
@@ -345,6 +352,9 @@ impl Store {
                         serde_json::from_value::<Status>(p["status"].clone()),
                     ) {
                         s.presence.insert(id, st);
+                        if let Some(cs) = p["client_status"].as_object() {
+                            s.client_status.insert(id, cs.keys().cloned().collect());
+                        }
                     }
                 }
                 Change::Relationships
@@ -520,6 +530,9 @@ impl Store {
                 let Ok(uid) = serde_json::from_value::<Snowflake>(d["user"]["id"].clone()) else { return };
                 if let Ok(st) = serde_json::from_value::<Status>(d["status"].clone()) {
                     s.presence.insert(uid, st);
+                }
+                if let Some(cs) = d["client_status"].as_object() {
+                    s.client_status.insert(uid, cs.keys().cloned().collect());
                 }
                 Change::Presence(uid)
             }

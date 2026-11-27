@@ -40,6 +40,13 @@ pub struct Settings {
     pub sensitivity: f32,
     #[serde(default)]
     pub user_volumes: std::collections::HashMap<String, u32>,
+    /// Last window position and size: [x, y, width, height], and maximized.
+    #[serde(default)]
+    pub window: Option<[f32; 4]>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub pinned_dms: Vec<String>,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]

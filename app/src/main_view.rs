@@ -74,6 +74,9 @@ pub struct MainView {
     /// Emoji picker: None = closed; Some(None) = for the composer; Some(Some(msg)) = react to msg.
     emoji_for: Option<Option<Snowflake>>,
     revealed: HashSet<Snowflake>,
+    /// Full-size image viewer: (url, zoomed)
+    viewer: Option<(String, bool)>,
+    raw: Option<String>,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
     _voice_ticker: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -221,6 +224,8 @@ impl MainView {
             window_active: true,
             emoji_for: None,
             revealed: HashSet::new(),
+            viewer: None,
+            raw: None,
             profile: None,
             _voice_ticker: None,
             _tasks: tasks,
@@ -924,6 +929,104 @@ impl MainView {
         )
     }
 
+    fn render_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let (url, zoomed) = self.viewer.clone()?;
+        let zoom = self.plugins.is_enabled("ImageZoom");
+        let reverse = self.plugins.is_enabled("ReverseImageSearch");
+        let enc = |u: &str| url_encode(u);
+        let engines = [
+            ("Google", format!("https://lens.google.com/uploadbyurl?url={}", enc(&url))),
+            ("Yandex", format!("https://yandex.com/images/search?rpt=imageview&url={}", enc(&url))),
+            ("TinEye", format!("https://tineye.com/search?url={}", enc(&url))),
+        ];
+        let open = url.clone();
+        Some(
+            div()
+                .id("viewer")
+                .absolute()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(ca(dc_themes::Color(0x000000), 0.85))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.viewer = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("viewer-img")
+                        .when(zoomed, |d| d.size_full().overflow_scroll())
+                        .when(!zoomed, |d| d.max_w(gpui::relative(0.9)).max_h(gpui::relative(0.8)))
+                        .when(zoom, |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if zoom {
+                                if let Some(v) = this.viewer.as_mut() {
+                                    v.1 = !v.1;
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .child(img(url.clone()).when(!zoomed, |i| i.max_w(px(1200.)).max_h(px(800.)).object_fit(gpui::ObjectFit::Contain))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(ui::link_button("open-original", "Open original", cx).on_click(move |_, _, cx| cx.open_url(&open)))
+                        .when(reverse, |d| {
+                            d.children(engines.into_iter().map(|(name, link)| {
+                                ui::link_button(name, format!("Search {name}"), cx).on_click(move |_, _, cx| cx.open_url(&link))
+                            }))
+                        }),
+                )
+                .child(div().text_xs().text_color(c(t.muted)).child("Click outside to close")),
+        )
+        .map(|d| d.into_any_element())
+    }
+
+    fn render_raw(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let raw = self.raw.clone()?;
+        let copy = raw.clone();
+        Some(
+            div()
+                .id("raw-backdrop")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ca(dc_themes::Color(0x000000), 0.6))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.raw = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("raw-card")
+                        .w(px(560.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(c(t.surface))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().font_weight(FontWeight::BOLD).text_color(c(t.header)).child("Raw message"))
+                        .child(div().p_3().rounded_md().bg(c(t.rail)).font_family("Consolas").text_sm().child(raw))
+                        .child(ui::button("copy-raw", "Copy", cx).w(px(100.)).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_members(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
         let g = self.guild?;
@@ -932,6 +1035,7 @@ impl MainView {
         }
         let s = self.client.store.read();
         let guild = s.guilds.get(&g);
+        let platforms = self.plugins.is_enabled("PlatformIndicators");
         let rows: Vec<AnyElement> = s
             .member_lists
             .get(&g)
@@ -980,6 +1084,14 @@ impl MainView {
                                         .child(div().absolute().bottom_0().right_0().child(status_dot(*status, cx))),
                                 )
                                 .child(div().flex_1().truncate().text_color(c(color.map(dc_themes::Color).unwrap_or(t.muted))).child(name))
+                                .when(platforms, |d| {
+                                    let icons: String = s
+                                        .client_status
+                                        .get(user)
+                                        .map(|p| p.iter().map(|x| match x.as_str() { "mobile" => "📱", "web" => "🌐", _ => "🖥" }).collect())
+                                        .unwrap_or_default();
+                                    d.child(div().text_xs().child(icons))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_profile(uid, cx)))
                                 .into_any_element()
                         }
@@ -1014,6 +1126,8 @@ impl MainView {
         let pronouns = data.as_ref().and_then(|d| d["user_profile"]["pronouns"].as_str().map(String::from)).unwrap_or_default();
         let is_me = s.me.as_ref().map(|m| m.id) == Some(uid);
         let status = s.presence.get(&uid).copied().unwrap_or_default();
+        let since = s.friends_since.get(&uid).cloned().filter(|_| self.plugins.is_enabled("FriendsSince"));
+        let copy_link = self.plugins.is_enabled("CopyUserURLs");
         let in_call = self.voice.as_ref().is_some_and(|v| s.voice.get(&uid).and_then(|vs| vs.channel_id) == Some(v.channel));
         drop(s);
         let volume = crate::config::Settings::load().user_volumes.get(&uid.to_string()).copied().unwrap_or(100);
@@ -1062,6 +1176,16 @@ impl MainView {
                                 .when(!bio.is_empty(), |d| {
                                     d.child(div().mt_2().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).child("ABOUT ME"))
                                         .child(div().text_sm().text_color(c(t.text)).child(bio))
+                                })
+                                .when_some(since, |d, since| {
+                                    let date = since.get(..10).unwrap_or(&since).to_string();
+                                    d.child(div().mt_2().text_xs().font_weight(FontWeight::BOLD).text_color(c(t.muted)).child("FRIENDS SINCE"))
+                                        .child(div().text_sm().text_color(c(t.text)).child(date))
+                                })
+                                .when(copy_link, |d| {
+                                    d.child(ui::link_button("copy-link", "Copy profile link", cx).mt_2().on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("https://discord.com/users/{uid}")));
+                                    }))
                                 })
                                 .when(data.is_none(), |d| d.child(div().text_xs().text_color(c(t.muted)).child("Loading profile…")))
                                 .when(in_call && !is_me, |d| {
@@ -1794,10 +1918,15 @@ impl MainView {
                 })
                 .collect()
             }
-            None => s
-                .dms()
+            None => {
+                let pin_dms = self.plugins.is_enabled("PinDMs");
+                let pinned: Vec<String> = if pin_dms { crate::config::Settings::load().pinned_dms } else { vec![] };
+                let mut dms = s.dms();
+                dms.sort_by_key(|c| !pinned.contains(&c.id.to_string()));
+                dms
                 .into_iter()
                 .map(|ch| {
+                    let is_pinned = pinned.contains(&ch.id.to_string());
                     let id = ch.id;
                     let users: Vec<_> = ch.recipient_ids.iter().filter_map(|u| s.users.get(u)).collect();
                     let name = ch.name.clone().unwrap_or_else(|| users.iter().map(|u| u.display_name()).collect::<Vec<_>>().join(", "));
@@ -1825,10 +1954,33 @@ impl MainView {
                                 .child(name),
                         )
                         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+                        .when(pin_dms, |d| {
+                            d.child(
+                                div()
+                                    .id(("pin-dm", id.0))
+                                    .text_xs()
+                                    .when(!is_pinned, |d| d.invisible().group_hover("dm-row", |s| s.visible()))
+                                    .child("📌")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let mut st = crate::config::Settings::load();
+                                        let key = id.to_string();
+                                        if let Some(i) = st.pinned_dms.iter().position(|x| *x == key) {
+                                            st.pinned_dms.remove(i);
+                                        } else {
+                                            st.pinned_dms.push(key);
+                                        }
+                                        st.save();
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .group("dm-row")
                         .on_click(cx.listener(move |this, _, _, cx| this.select_channel(id, cx)))
                         .into_any_element()
                 })
-                .collect(),
+                .collect()
+            }
         };
         let me = s.me.clone();
         drop(s);
@@ -1990,7 +2142,17 @@ impl MainView {
             if is_image {
                 let (w, h) = fit(a.width.unwrap_or(400), a.height.unwrap_or(300), 400, 300);
                 let src = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
-                body = body.child(img(format!("{src}?width={w}&height={h}")).w(px(w as f32)).h(px(h as f32)).rounded_md());
+                let full = a.url.clone();
+                body = body.child(
+                    div()
+                        .id(("img", a.id.0))
+                        .cursor_pointer()
+                        .child(img(format!("{src}?width={w}&height={h}")).w(px(w as f32)).h(px(h as f32)).rounded_md())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.viewer = Some((full.clone(), false));
+                            cx.notify();
+                        })),
+                );
             } else {
                 let url = a.url.clone();
                 body = body.child(
@@ -2058,6 +2220,24 @@ impl MainView {
                 this.emoji_for = Some(Some(msg_id));
                 cx.notify();
             }));
+        let raw_btn = self.plugins.is_enabled("ViewRaw").then(|| {
+            let content = msg.content.clone();
+            div()
+                .id(("raw", msg.id.0))
+                .invisible()
+                .group_hover("msg-row", |s| s.visible())
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(c(t.muted))
+                .bg(c(t.surface))
+                .child("{ }")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.raw = Some(content.clone());
+                    cx.notify();
+                }))
+        });
         let gutter: AnyElement = if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
@@ -2082,7 +2262,7 @@ impl MainView {
             .hover(|d| d.bg(c(t.hover)))
             .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
             .group("msg-row")
-            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().child(react_btn)))
+            .child(div().flex().gap_4().child(gutter).child(body).child(div().flex_none().flex().gap_1().children(raw_btn).child(react_btn)))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                 if ev.click_count() == 2 {
                     if mine && click_actions {
@@ -2345,6 +2525,8 @@ impl Render for MainView {
             .children(self.render_side_results(cx).or_else(|| self.render_members(cx)))
             .children(self.render_picker(cx))
             .children(self.render_emoji_picker(cx))
+            .children(self.render_viewer(cx))
+            .children(self.render_raw(cx))
             .children(self.render_profile(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }
@@ -2428,6 +2610,15 @@ fn channel_row(
                 .child(label),
         )
         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn apply_voice_settings(h: &dc_voice::VoiceHandle, s: &crate::config::Settings) {

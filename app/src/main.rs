@@ -33,6 +33,7 @@ enum Screen {
 }
 
 struct Root {
+    _bounds_sub: Option<gpui::Subscription>,
     screen: Screen,
     plugins: Arc<dc_plugins::Registry>,
     _sub: Option<gpui::Subscription>,
@@ -42,7 +43,16 @@ struct Root {
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let plugins = dc_plugins::Registry::new(Some(config::plugins_file()));
-        let mut this = Self { screen: Screen::Starting, plugins, _sub: None, _tray_task: None };
+        // Remember window size and position.
+        let bounds_sub = cx.observe_window_bounds(window, |_, window, _| {
+            let mut s = config::Settings::load();
+            s.maximized = window.is_maximized();
+            if let gpui::WindowBounds::Windowed(b) = window.window_bounds() {
+                s.window = Some([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)]);
+            }
+            s.save();
+        });
+        let mut this = Self { _bounds_sub: Some(bounds_sub), screen: Screen::Starting, plugins, _sub: None, _tray_task: None };
 
         // Tray icon + close-to-tray (Windows).
         if let Some(tray) = desktop::Tray::new() {
@@ -124,10 +134,14 @@ fn main() {
         cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let bounds = match settings.window {
+            Some([x, y, w, h]) if w >= 940.0 && h >= 500.0 => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),
+            _ => Bounds::centered(None, size(px(1280.), px(800.)), cx),
+        };
+        let window_bounds = if settings.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) };
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions { title: Some(desktop::WINDOW_TITLE.into()), ..Default::default() }),
                 window_min_size: Some(size(px(940.), px(500.))),
                 ..Default::default()

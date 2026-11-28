@@ -43,3 +43,12 @@ The single public release is cut when every box is checked.
 - [x] Installer (per-user NSIS setup with Start menu entry and uninstaller), app icon, Hangar-ready (--quit, --uninstall, SHA256SUMS.txt; see docs/hangar.md)
 - [x] Real-account test pass by Anthony (it works)
 - [x] Releases: every push to main publishes v0.1.<n>; the built-in updater installs them
+
+## Big update (settings, themes, plugins)
+- [x] Settings rebuilt Discord-style: grouped sidebar (User / App / Driftcord), fade-in pages
+- [x] New pages: Privacy & Safety (blocked users, unblock, privacy plugins), Devices (log out other devices), Accessibility, Chat, Streamer Mode, Backup & Restore, About with live changelog
+- [x] New settings, all working: 24-hour time, link previews, inline media, reactions, reveal spoilers, emoticons → emoji, animated emoji, role colors, typing line, chat font size, message spacing, reduce motion, underline links, hide muted channels, member list remembered, DM-only notifications, separate message/voice sounds, Streamer Mode, reset settings
+- [x] Themes page: 25 built-ins split into dark/light, theme editor with live preview, edit/delete custom themes, import/export via clipboard
+- [x] Plugins page: search, categories, per-plugin options (toggles, choices, text rules)
+- [x] New plugins wired: TypingIndicator, MessageLinkEmbeds, ServerListIndicators, KeepCurrentChannel, BetterSessions; Translate language choice; TextReplace rules
+- [x] Lighter: voice calls only redraw when someone starts/stops talking; settings read without copying in hot paths

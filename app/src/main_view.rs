@@ -40,7 +40,7 @@ use dc_core::store::Change;
 use dc_core::{ChannelKind, Client, ClientNotice, Message, Snowflake};
 use dc_plugins::{Outgoing, Registry};
 use gpui::{
-    div, img, list, prelude::*, px, AnyElement, App, Context, Entity, EventEmitter, Focusable, FontWeight, ListAlignment,
+    div, img, list, prelude::*, px, AnimationExt, AnyElement, App, Context, Entity, EventEmitter, Focusable, FontWeight, ListAlignment,
     ListState, SharedString, Task, Window,
 };
 use std::collections::HashSet;
@@ -119,6 +119,8 @@ pub struct MainView {
     notice: Option<SharedString>,
     raw: Option<String>,
     translations: std::collections::HashMap<Snowflake, String>,
+    /// MessageLinkEmbeds: linked message id → message (None while loading or missing).
+    link_cache: std::collections::HashMap<Snowflake, Option<Message>>,
     /// Last-read message when the channel was opened (draws the NEW line).
     unread_marker: Option<Snowflake>,
     /// Open right-click menu: where, and its items.
@@ -220,8 +222,12 @@ impl MainView {
                     }
                     ClientNotice::Dispatch(name, data) => {
                         if name == "READY" || name == "RESUMED" {
+                            let first = this.connecting;
                             this.reconnecting = false;
                             this.connecting = false;
+                            if first && this.guild.is_none() && this.channel.is_none() && this.plugins.is_enabled("KeepCurrentChannel") {
+                                this.restore_last_place(cx);
+                            }
                             let st = crate::config::Settings::load();
                             this.client.gateway.set_presence(&st.status, Some(&st.custom_status));
                             cx.notify();
@@ -293,7 +299,7 @@ impl MainView {
             pending_watch: None,
             picker: None,
             stream_quality: "720p30",
-            show_members: true,
+            show_members: crate::config::Settings::with(|s| s.show_member_list),
             friends_tab: 0,
             pins: None,
             search,
@@ -309,6 +315,7 @@ impl MainView {
             notice: None,
             raw: None,
             translations: Default::default(),
+            link_cache: Default::default(),
             unread_marker: None,
             menu: None,
             switcher: None,
@@ -347,6 +354,87 @@ impl MainView {
         cx.notify();
     }
 
+    /// KeepCurrentChannel: reopen the server and channel from last time.
+    fn restore_last_place(&mut self, cx: &mut Context<Self>) {
+        let (guild, dm) = crate::config::Settings::with(|s| (s.last_guild.clone(), s.last_channels.get("@me").cloned()));
+        let guild: Option<Snowflake> = guild.and_then(|g| g.parse().ok().map(Snowflake)).filter(|g| self.client.store.read().guilds.contains_key(g));
+        match guild {
+            Some(g) => self.select_guild(Some(g), cx),
+            None => {
+                if let Some(ch) = dm.and_then(|c| c.parse().ok().map(Snowflake)).filter(|c| self.client.store.read().channels.contains_key(c)) {
+                    self.select_channel(ch, cx);
+                }
+            }
+        }
+    }
+
+    /// MessageLinkEmbeds: a quote card for the first discord.com message link.
+    fn message_link_card(&mut self, msg: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.plugins.is_enabled("MessageLinkEmbeds") {
+            return None;
+        }
+        let (ch, id) = find_message_link(&msg.content)?;
+        if !self.link_cache.contains_key(&id) {
+            let found = self.client.store.read().messages.get(&ch).and_then(|l| l.iter().find(|m| m.id == id).cloned());
+            let pending = found.is_none();
+            self.link_cache.insert(id, found);
+            if pending {
+                let rest = self.client.rest.clone();
+                cx.spawn(async move |this, cx| {
+                    let r = runtime::spawn(async move { rest.message(ch, id).await.ok().flatten() }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(m) = r {
+                            this.link_cache.insert(id, Some(m));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let m = self.link_cache.get(&id)?.clone()?;
+        let t = tokens(cx);
+        let text: String = {
+            let s = self.client.store.read();
+            let short: String = m.content.chars().take(300).collect();
+            format::resolve(&short, &s, None)
+        };
+        let text = if text.is_empty() { if m.attachments.is_empty() { "(no text)".to_string() } else { format!("📎 {}", m.attachments[0].filename) } } else { text };
+        Some(
+            div()
+                .id(("mlink", msg.id.0))
+                .flex()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .max_w(px(520.))
+                .rounded_md()
+                .bg(c(t.surface))
+                .border_l_4()
+                .border_color(c(t.accent))
+                .cursor_pointer()
+                .hover(|d| d.bg(c(t.hover)))
+                .child(ui::avatar(m.author.avatar_url(48), 24.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .items_baseline()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(m.author.display_name().to_string()))
+                                .child(div().text_xs().text_color(c(t.muted)).child(format::timestamp(m.id))),
+                        )
+                        .child(div().text_sm().text_color(c(t.text)).child(text)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to(ch, cx)))
+                .into_any_element(),
+        )
+    }
+
     fn message_count(&self) -> usize {
         self.channel
             .and_then(|ch| self.client.store.read().messages.get(&ch).map(|m| m.len()))
@@ -355,14 +443,19 @@ impl MainView {
 
     fn select_guild(&mut self, guild: Option<Snowflake>, cx: &mut Context<Self>) {
         self.guild = guild;
-        // Open the first readable text channel.
-        let first = guild.and_then(|g| {
+        // Open the last channel you were in (KeepCurrentChannel), else the first readable one.
+        let remembered = guild.filter(|_| self.plugins.is_enabled("KeepCurrentChannel")).and_then(|g| {
+            let id: Snowflake = crate::config::Settings::with(|s| s.last_channels.get(&g.to_string()).cloned())?.parse().ok().map(Snowflake)?;
+            let s = self.client.store.read();
+            s.channels.get(&id).filter(|c| c.guild_id == Some(g) && s.can_view(c)).map(|c| c.id)
+        });
+        let first = remembered.or_else(|| guild.and_then(|g| {
             let s = self.client.store.read();
             s.guild_channels(g)
                 .into_iter()
                 .find(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Announcement) && s.can_view(c))
                 .map(|c| c.id)
-        });
+        }));
         match first {
             Some(ch) => self.select_channel(ch, cx),
             None => {
@@ -377,6 +470,13 @@ impl MainView {
 
     fn select_channel(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
         self.channel = Some(ch);
+        if self.plugins.is_enabled("KeepCurrentChannel") {
+            let guild = self.guild;
+            crate::config::Settings::update(|s| {
+                s.last_guild = guild.map(|g| g.to_string());
+                s.last_channels.insert(guild.map(|g| g.to_string()).unwrap_or_else(|| "@me".into()), ch.to_string());
+            });
+        }
         self.scrolled_up = false;
         self.unread_marker = {
             let s = self.client.store.read();
@@ -507,6 +607,7 @@ impl MainView {
                 return;
             }
         }
+        let text = if crate::config::Settings::with(|s| s.convert_emoticons) { crate::emoji::convert_emoticons(&text) } else { text };
         let mut out = Outgoing { content: text, reply_to: self.reply_to.take(), reply_mention: true, silent: false };
         if !self.plugins.before_send(&mut out) {
             return;
@@ -568,8 +669,12 @@ impl MainView {
         }
         self.translations.insert(msg, "Translating…".into());
         let http = self.client.rest.http().clone();
+        let target = match self.plugins.option_str("Translate", "target") {
+            t if t.is_empty() => "en".to_string(),
+            t => t,
+        };
         cx.spawn(async move |this, cx| {
-            let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={}", url_encode(&text));
+            let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&q={}", url_encode(&text));
             let r = runtime::spawn(async move {
                 let v: serde_json::Value = http.get(url).send().await.ok()?.json().await.ok()?;
                 let out: String = v[0].as_array()?.iter().filter_map(|p| p[0].as_str()).collect();
@@ -659,7 +764,7 @@ impl MainView {
 
     fn voice_sound(&self, d: &serde_json::Value) {
         let Some(v) = &self.voice else { return };
-        if !crate::config::Settings::load().sounds {
+        if !crate::config::Settings::with(|s| s.voice_sounds) {
             return;
         }
         let me = self.client.store.read().me.as_ref().map(|u| u.id.to_string());
@@ -1434,6 +1539,9 @@ impl MainView {
         if looking || muted || !(is_dm || mentioned) {
             return;
         }
+        if !is_dm && crate::config::Settings::with(|s| s.notify_all_dms_only) {
+            return;
+        }
         let where_ = match chan {
             Some(c) if !c.kind.is_dm() => format!(" (#{})", c.name.clone().unwrap_or_default()),
             _ => String::new(),
@@ -1442,10 +1550,14 @@ impl MainView {
         let body: String = format::resolve(&m.content, &s, m.guild_id).chars().take(200).collect();
         drop(s);
         let st = crate::config::Settings::load();
-        if st.sounds {
+        if st.status == "dnd" {
+            return;
+        }
+        if st.message_sound {
             dc_voice::audio::play(dc_voice::audio::Sound::Message);
         }
-        if st.desktop_notifications && st.status != "dnd" {
+        let (title, body) = if st.streamer_mode { ("New message".to_string(), "Streamer Mode is hiding the details.".to_string()) } else { (title, body) };
+        if st.desktop_notifications {
             std::thread::spawn(move || {
                 let _ = notify_rust::Notification::new().appname("Driftcord").summary(&title).body(&body).show();
             });
@@ -2191,9 +2303,8 @@ impl MainView {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let plugins = self.plugins.clone();
-        let rest = Some(self.client.rest.clone());
-        let me = self.client.store.read().me.clone();
-        let view = cx.new(|cx| SettingsView::new(plugins, rest, me, window, cx));
+        let client = self.client.clone();
+        let view = cx.new(|cx| SettingsView::new(client, plugins, window, cx));
         self._subs.push(cx.subscribe(&view, |this, _, ev: &crate::settings_view::Event, cx| match ev {
             crate::settings_view::Event::Close => {
                 this.settings = None;
@@ -2222,10 +2333,22 @@ impl MainView {
         self.voice = Some(Voice { guild, channel, session_id: None, handle: None, camera_on: false, tiles: Default::default(), _frames: None });
         self.client.gateway.voice_state(guild.map(|g| g.to_string()), Some(channel.to_string()), self.self_mute, self.self_deaf);
         // Redraw a few times a second for speaking indicators.
-        self._voice_ticker = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                return;
+        // Redraw only when who's speaking changes (keeps idle calls nearly free).
+        self._voice_ticker = Some(cx.spawn(async move |this, cx| {
+            let mut last: Vec<u64> = Vec::new();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let ok = this.update(cx, |this, cx| {
+                    let mut now: Vec<u64> = this.voice.as_ref().and_then(|v| v.handle.as_ref()).map(|h| h.speaking()).unwrap_or_default();
+                    now.sort_unstable();
+                    if now != last {
+                        last = now;
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
             }
         }));
         cx.notify();
@@ -2977,6 +3100,14 @@ impl MainView {
                 rail_item("home", home_icon, home_selected, false, dm_mentions, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.select_guild(None, cx))),
             )
+            .when(self.plugins.is_enabled("ServerListIndicators"), |d| {
+                let online = s
+                    .relationships
+                    .iter()
+                    .filter(|(id, k)| **k == 1 && s.presence.get(id).is_some_and(|p| !matches!(p, dc_core::Status::Offline | dc_core::Status::Invisible)))
+                    .count();
+                d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(t.muted)).child(format!("{online} online")))
+            })
             .when(self.plugins.is_enabled("ReadAllNotificationsButton"), |d| {
                 d.child(
                     div()
@@ -3004,6 +3135,9 @@ impl MainView {
             None => "Direct Messages".into(),
         };
         let show_hidden = self.plugins.is_enabled("ShowHiddenChannels");
+        let hide_muted = crate::config::Settings::with(|s| s.hide_muted_channels);
+        let typing_dots_on = self.plugins.is_enabled("TypingIndicator");
+        let animate_dots = !self.plugins.is_enabled("NoTypingAnimation");
         let rows: Vec<AnyElement> = match self.guild {
             Some(g) => {
                 let all = s.guild_channels(g);
@@ -3098,6 +3232,14 @@ impl MainView {
                             let muted = s.is_muted(ch);
                             let unread = s.is_unread(ch) && !muted;
                             let mentions = s.mentions.get(&id).copied().unwrap_or(0);
+                            if muted && !selected && mentions == 0 && hide_muted {
+                                return div().into_any_element();
+                            }
+                            let someone_typing = typing_dots_on && {
+                                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                let me = s.me.as_ref().map(|m| m.id);
+                                s.typing.get(&id).is_some_and(|v| v.iter().any(|(u, ts)| now.saturating_sub(*ts) < 10 && Some(*u) != me))
+                            };
                             let icon = match kind {
                                 ChannelKind::Forum | ChannelKind::Media => Icon::forum,
                                 ChannelKind::Announcement => Icon::megaphone,
@@ -3124,6 +3266,7 @@ impl MainView {
                             div()
                                 .child(
                                     channel_row_icon(("ch", id.0), Some(icon), name.clone(), selected, unread, mentions, cx)
+                                        .when(someone_typing, |d| d.child(typing_dots(SharedString::from(format!("ct-{}", id.0)), animate_dots, cx)))
                                         .when(muted && !selected, |d| d.opacity(0.5))
                                         .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                             let items = this.channel_menu(id);
@@ -3365,6 +3508,9 @@ impl MainView {
         if deco.hidden {
             return div().into_any_element();
         }
+        let (compact, show_embeds, inline_media, show_reactions, reveal_all, role_colors, spacing, font_size) =
+            crate::config::Settings::with(|s| (s.compact, s.show_embeds, s.inline_media, s.show_reactions, s.reveal_spoilers, s.role_colors, s.message_spacing, s.chat_font_size));
+        let author_color = if role_colors { author_color } else { None };
         let me = self.client.store.read().me.as_ref().map(|u| u.id);
         let mine = me == Some(msg.author.id);
         let click_actions = self.plugins.is_enabled("MessageClickActions");
@@ -3397,7 +3543,7 @@ impl MainView {
                 big.into_iter().map(|(id, anim)| img(crate::emoji::custom_url(id, anim, 96)).size(px(48.))),
             ));
         } else if !blocks.is_empty() {
-            let revealed = self.revealed.contains(&msg.id);
+            let revealed = reveal_all || self.revealed.contains(&msg.id);
             let has_spoiler = msg.content.contains("||");
             body = body.child(
                 div()
@@ -3421,7 +3567,7 @@ impl MainView {
         }
         for a in &msg.attachments {
             let is_image = a.content_type.as_deref().is_some_and(|c| c.starts_with("image/"));
-            if is_image {
+            if is_image && inline_media {
                 let (w, h) = fit(a.width.unwrap_or(400), a.height.unwrap_or(300), 400, 300);
                 let src = a.proxy_url.clone().unwrap_or_else(|| a.url.clone());
                 let full = a.url.clone();
@@ -3508,10 +3654,15 @@ impl MainView {
             card = card.child(div().text_xs().text_color(c(t.muted)).child(format!("{total} votes{}", if closed { " · Poll closed" } else { "" })));
             body = body.child(card);
         }
-        for e in &msg.embeds {
-            body = body.child(render_embed(e, cx));
+        if let Some(card) = self.message_link_card(&msg, cx) {
+            body = body.child(card);
         }
-        if !msg.reactions.is_empty() {
+        if show_embeds {
+            for e in &msg.embeds {
+                body = body.child(render_embed(e, cx));
+            }
+        }
+        if show_reactions && !msg.reactions.is_empty() {
             let reactions = msg.reactions.iter().enumerate().map(|(i, r)| {
                 let emoji = r.emoji.clone();
                 let me_reacted = r.me;
@@ -3577,7 +3728,6 @@ impl MainView {
                     this.open_menu(ev.position, items.clone(), cx);
                 }))
             });
-        let compact = crate::config::Settings::load().compact;
         let gutter: AnyElement = if compact {
             div().w(px(56.)).flex_none().pt(px(2.)).text_xs().text_color(c(t.muted)).child(format::short_time(msg.id)).into_any_element()
         } else if grouped {
@@ -3611,8 +3761,9 @@ impl MainView {
             .flex()
             .flex_col()
             .px_4()
-            .when(!grouped, |d| d.mt_4())
+            .when(!grouped, |d| d.mt(px(spacing)))
             .py(px(2.))
+            .text_size(px(font_size))
             .when(editing, |d| d.bg(ca(t.accent, 0.08)))
             .hover(|d| d.bg(c(t.hover)))
             .when_some(reply_preview, |d, r| d.child(div().pl(px(56.)).text_xs().text_color(c(t.muted)).truncate().child(r)))
@@ -3669,6 +3820,7 @@ impl MainView {
                     .collect()
             })
             .unwrap_or_default();
+        let typing: Vec<String> = if crate::config::Settings::with(|s| s.show_typing) { typing } else { vec![] };
         let reply_name = self.reply_to.and_then(|id| {
             self.channel
                 .and_then(|ch| s.messages.get(&ch))
@@ -3757,6 +3909,7 @@ impl MainView {
                             ui::icon_button("toggle-members", Icon::users, if on { "Hide Member List" } else { "Show Member List" }, on.then_some(t.header), cx)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.show_members = !on;
+                                    crate::config::Settings::update(|s| s.show_member_list = !on);
                                     cx.notify();
                                 })),
                         )
@@ -3846,7 +3999,7 @@ impl MainView {
                             .gap_1()
                             .text_xs()
                             .text_color(c(t.muted))
-                            .when(!typing.is_empty(), |d| d.children(typing_avatars.into_iter().take(3).map(|u| ui::avatar(u, 14.))))
+                            .when(!typing.is_empty(), |d| d.child(typing_dots("typing-line", !self.plugins.is_enabled("NoTypingAnimation"), cx)).children(typing_avatars.into_iter().take(3).map(|u| ui::avatar(u, 14.))))
                             .child(match typing.len() {
                                 0 => String::new(),
                                 1 => format!("{} is typing…", typing[0]),
@@ -3958,6 +4111,17 @@ impl Render for MainView {
                     .into_any_element(),
             }
         };
+        let center: AnyElement = if crate::config::Settings::with(|s| s.streamer_mode) {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(center)
+                .child(div().px_2().rounded_sm().bg(gpui::rgb(0x593695)).text_xs().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("STREAMER MODE"))
+                .into_any_element()
+        } else {
+            center
+        };
         let body = div()
             .flex_1()
             .min_h_0()
@@ -3977,17 +4141,17 @@ impl Render for MainView {
                 None => self.render_chat(cx).into_any_element(),
             })
             .children(self.render_side_results(cx).or_else(|| self.render_members(cx)))
-            .children(self.render_picker(cx))
-            .children(self.render_emoji_picker(cx))
-            .children(self.render_gif_picker(cx))
-            .children(self.render_sticker_picker(cx))
-            .children(self.render_viewer(cx))
-            .children(self.render_raw(cx))
-            .children(self.render_profile(cx))
-            .children(self.render_switcher(cx))
-            .children(self.render_status_dialog(cx))
+            .children(fade_in("anim-picker", self.render_picker(cx)))
+            .children(fade_in("anim-emoji_picker", self.render_emoji_picker(cx)))
+            .children(fade_in("anim-gif_picker", self.render_gif_picker(cx)))
+            .children(fade_in("anim-sticker_picker", self.render_sticker_picker(cx)))
+            .children(fade_in("anim-viewer", self.render_viewer(cx)))
+            .children(fade_in("anim-raw", self.render_raw(cx)))
+            .children(fade_in("anim-profile", self.render_profile(cx)))
+            .children(fade_in("anim-switcher", self.render_switcher(cx)))
+            .children(fade_in("anim-status_dialog", self.render_status_dialog(cx)))
             .children(self.render_menu(cx))
-            .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)));
+            .children(fade_in("anim-settings", self.settings.clone().map(|s| div().absolute().size_full().child(s).into_any_element())));
         div().size_full().flex().flex_col().child(ui::title_bar(Some(center), cx)).child(body)
     }
 }
@@ -4130,6 +4294,64 @@ fn status_dot(status: dc_core::Status, cx: &App) -> impl IntoElement {
     div().size(px(12.)).rounded_full().border_2().border_color(c(t.sidebar)).bg(c(color))
 }
 
+/// (channel, message) from the first discord.com/channels/… link in a message.
+fn find_message_link(content: &str) -> Option<(Snowflake, Snowflake)> {
+    for (i, _) in content.match_indices("/channels/") {
+        let before = &content[..i];
+        if !(before.ends_with("discord.com") || before.ends_with("discordapp.com")) {
+            continue;
+        }
+        let mut parts = content[i + "/channels/".len()..].split('/');
+        let _guild = parts.next()?;
+        let ch: u64 = parts.next()?.parse().ok()?;
+        let id_part = parts.next()?;
+        let digits: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let id: u64 = digits.parse().ok()?;
+        return Some((Snowflake(ch), Snowflake(id)));
+    }
+    None
+}
+
+/// Fade an overlay in when it opens (skipped with Reduce motion).
+fn fade_in(id: &'static str, el: Option<AnyElement>) -> Option<AnyElement> {
+    let el = el?;
+    if crate::config::Settings::with(|s| s.reduce_motion) {
+        return Some(el);
+    }
+    Some(
+        div()
+            .absolute()
+            .size_full()
+            .child(el)
+            .with_animation(id, gpui::Animation::new(Duration::from_millis(140)).with_easing(gpui::ease_out_quint()), |d, v| d.opacity(v))
+            .into_any_element(),
+    )
+}
+
+/// Three bouncing dots, Discord's "someone is typing" mark.
+fn typing_dots(id: impl Into<SharedString>, animate: bool, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let animate = animate && !crate::config::Settings::with(|s| s.reduce_motion);
+    let id: SharedString = id.into();
+    let dots = div().flex().items_center().gap(px(3.)).flex_none();
+    if !animate {
+        return dots.children((0..3).map(|_| div().size(px(5.)).rounded_full().bg(c(t.header)))).into_any_element();
+    }
+    dots.children((0..3).map(|i| {
+        div().size(px(5.)).rounded_full().bg(c(t.header)).with_animation(
+            SharedString::from(format!("{id}-{i}")),
+            gpui::Animation::new(Duration::from_millis(1200)).repeat(),
+            move |d, delta| {
+                // Each dot peaks a third of a cycle after the one before it.
+                let phase = (delta - i as f32 / 3.0).rem_euclid(1.0);
+                let v = (phase * std::f32::consts::TAU).sin().max(0.0);
+                d.opacity(0.35 + 0.65 * v).mt(px(-2.0 * v))
+            },
+        )
+    }))
+    .into_any_element()
+}
+
 fn mention_pill(n: u32, cx: &App) -> impl IntoElement {
     let t = tokens(cx);
     div()
@@ -4156,7 +4378,7 @@ fn highlight(fmt: u16, t: &dc_themes::Tokens) -> gpui::HighlightStyle {
     if fmt & ITALIC != 0 {
         h.font_style = Some(gpui::FontStyle::Italic);
     }
-    if fmt & (UNDERLINE | LINK) != 0 {
+    if fmt & UNDERLINE != 0 || (fmt & LINK != 0 && crate::config::Settings::with(|s| s.underline_links)) {
         h.underline = Some(gpui::UnderlineStyle { thickness: px(1.), color: None, wavy: false });
     }
     if fmt & STRIKE != 0 {
@@ -4312,5 +4534,19 @@ mod tests {
         assert_eq!(super::fit(800, 600, 400, 300), (400, 300));
         assert_eq!(super::fit(100, 50, 400, 300), (100, 50));
         assert_eq!(super::fit(1000, 2000, 400, 300), (150, 300));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn finds_discord_message_links() {
+        let t = "look https://discord.com/channels/1/22/333 and more";
+        assert_eq!(find_message_link(t), Some((Snowflake(22), Snowflake(333))));
+        assert_eq!(find_message_link("https://ptb.discord.com/channels/1/2/3?x"), Some((Snowflake(2), Snowflake(3))));
+        assert_eq!(find_message_link("https://example.com/channels/1/2/3"), None);
+        assert_eq!(find_message_link("https://discord.com/channels/1/2"), None);
     }
 }

@@ -3,7 +3,7 @@
 //! Plugins whose whole job is a UI behavior (e.g. MessageClickActions) have no
 //! hooks here; the app checks `registry.is_enabled(id)` where the behavior lives.
 
-use crate::{Category, Decorations, EventCtx, Meta, Outgoing, Plugin};
+use crate::{Category, Decorations, EventCtx, Meta, OptionKind, Outgoing, Plugin, PluginOption};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,13 +18,18 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         Arc::new(TextReplace::default()),
         Arc::new(MessageLogger::default()),
         Arc::new(NoBlockedMessages),
-        Arc::new(VolumeBooster),
+        Arc::new(VolumeBooster::default()),
         Arc::new(SendTimestamps),
         Arc::new(AnonymiseFileNames),
         Arc::new(SilentMessageToggle),
         Arc::new(UiFlag(meta("ReadAllNotificationsButton", "Read All Notifications Button", "Adds a button above the server list that marks everything as read.", Category::Utility, false))),
         Arc::new(UiFlag(meta("TypingTweaks", "Typing Tweaks", "Shows the avatars of who's typing.", Category::Appearance, false))),
-        Arc::new(UiFlag(meta("Translate", "Translate", "Adds a translate button to messages (Google Translate).", Category::Utility, false))),
+        Arc::new(Translate::default()),
+        Arc::new(UiFlag(meta("TypingIndicator", "Typing Indicator", "Shows a typing dot next to channels where someone is typing.", Category::Appearance, false))),
+        Arc::new(UiFlag(meta("MessageLinkEmbeds", "Message Link Embeds", "Shows a preview of linked Discord messages.", Category::Chat, false))),
+        Arc::new(UiFlag(meta("ServerListIndicators", "Server List Indicators", "Shows how many friends are online under the Home button.", Category::Appearance, false))),
+        Arc::new(UiFlag(meta("KeepCurrentChannel", "Keep Current Channel", "Reopens the server and channel you were last in when Driftcord starts.", Category::Utility, true))),
+        Arc::new(UiFlag(meta("BetterSessions", "Better Sessions", "Lists your logged-in devices in Settings → Devices and lets you log them out.", Category::Privacy, true))),
         Arc::new(UiFlag(meta("MessageClickActions", "Message Click Actions", "Double-click your own message to edit it, hold Backspace and click to delete.", Category::Chat, true))),
         Arc::new(UiFlag(meta("ShowHiddenChannels", "Show Hidden Channels", "List channels you can't view (greyed out) so you know they exist.", Category::Utility, false))),
         Arc::new(UiFlag(meta("PlatformIndicators", "Platform Indicators", "Show whether people are on desktop, web or mobile.", Category::Appearance, false))),
@@ -36,7 +41,7 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         Arc::new(UiFlag(meta("ShowMeYourName", "Show Me Your Name", "Show usernames next to display names.", Category::Appearance, false))),
         Arc::new(UiFlag(meta("CopyUserURLs", "Copy User URLs", "Adds a 'Copy profile link' button to profile cards.", Category::Utility, false))),
         Arc::new(UiFlag(meta("ViewRaw", "View Raw", "Adds a { } button to messages to view and copy their raw content.", Category::Utility, false))),
-        Arc::new(UiFlag(meta("NoTypingAnimation", "No Typing Animation", "Static typing indicator to save CPU.", Category::Appearance, false))),
+        Arc::new(UiFlag(meta("NoTypingAnimation", "No Typing Animation", "Stops the bouncing dots in the typing indicator to save CPU.", Category::Appearance, false))),
     ]
 }
 
@@ -180,22 +185,47 @@ impl Plugin for TextReplace {
         }
         true
     }
+    fn options(&self) -> Vec<PluginOption> {
+        vec![PluginOption {
+            key: "rules",
+            label: "Rules",
+            note: "One per line: find => replace. Start a line with re: for a regex, e.g. re:(\\d+)c => $1°C",
+            kind: OptionKind::Text { default: "", multiline: true },
+        }]
+    }
     fn settings(&self) -> Value {
         let r = self.rules.read();
+        let text: Vec<String> = r.iter().map(|(f, t, re)| format!("{}{f} => {t}", if *re { "re:" } else { "" })).collect();
         json!({
+            "rules": text.join("\n"),
             "stringRules": r.iter().filter(|x| !x.2).map(|(f, t, _)| json!({ "find": f, "replace": t })).collect::<Vec<_>>(),
             "regexRules": r.iter().filter(|x| x.2).map(|(f, t, _)| json!({ "find": f, "replace": t })).collect::<Vec<_>>(),
         })
     }
-    /// Same shape as Vencord's TextReplace settings.
+    /// Accepts our `rules` text or Vencord's TextReplace settings.
     fn set_settings(&self, v: &Value) {
         let mut out = Vec::new();
-        for (key, is_regex) in [("stringRules", false), ("regexRules", true)] {
-            for r in v[key].as_array().into_iter().flatten() {
-                let f = r["find"].as_str().unwrap_or_default().to_string();
-                let t = r["replace"].as_str().unwrap_or_default().to_string();
-                if !f.is_empty() {
-                    out.push((f, t, is_regex));
+        if let Some(text) = v["rules"].as_str() {
+            for line in text.lines() {
+                let (re, line) = match line.strip_prefix("re:") {
+                    Some(rest) => (true, rest),
+                    None => (false, line),
+                };
+                if let Some((f, t)) = line.split_once("=>") {
+                    let f = f.trim();
+                    if !f.is_empty() {
+                        out.push((f.to_string(), t.trim().to_string(), re));
+                    }
+                }
+            }
+        } else {
+            for (key, is_regex) in [("stringRules", false), ("regexRules", true)] {
+                for r in v[key].as_array().into_iter().flatten() {
+                    let f = r["find"].as_str().unwrap_or_default().to_string();
+                    let t = r["replace"].as_str().unwrap_or_default().to_string();
+                    if !f.is_empty() {
+                        out.push((f, t, is_regex));
+                    }
                 }
             }
         }
@@ -208,6 +238,7 @@ impl Plugin for TextReplace {
 /// Keeps deleted messages visible (marked deleted) and remembers edits.
 #[derive(Default)]
 pub struct MessageLogger {
+    opts: RwLock<Value>,
     deleted: RwLock<std::collections::HashSet<dc_core::Snowflake>>,
     edits: RwLock<HashMap<dc_core::Snowflake, Vec<String>>>,
     /// Last known content, so we can record what an edit replaced.
@@ -218,8 +249,25 @@ impl Plugin for MessageLogger {
     fn meta(&self) -> Meta {
         meta("MessageLogger", "Message Logger", "Keeps deleted messages visible and shows edit history.", Category::Chat, false)
     }
+    fn options(&self) -> Vec<PluginOption> {
+        vec![
+            PluginOption { key: "logDeletes", label: "Keep deleted messages", note: "", kind: OptionKind::Bool(true) },
+            PluginOption { key: "logEdits", label: "Show edit history", note: "", kind: OptionKind::Bool(true) },
+            PluginOption { key: "ignoreSelf", label: "Ignore my own messages", note: "", kind: OptionKind::Bool(false) },
+        ]
+    }
+    fn settings(&self) -> Value {
+        self.opts.read().clone()
+    }
+    fn set_settings(&self, v: &Value) {
+        *self.opts.write() = v.clone();
+    }
     fn on_event(&self, name: &str, data: &mut Value, _ctx: &EventCtx) -> bool {
+        let opt = |k: &str, d: bool| self.opts.read()[k].as_bool().unwrap_or(d);
         let id = || serde_json::from_value::<dc_core::Snowflake>(data["id"].clone()).ok();
+        if !opt("logDeletes", true) && name.starts_with("MESSAGE_DELETE") {
+            return true;
+        }
         match name {
             "MESSAGE_CREATE" => {
                 if let (Some(id), Some(c)) = (id(), data["content"].as_str()) {
@@ -255,10 +303,16 @@ impl Plugin for MessageLogger {
             _ => true,
         }
     }
-    fn decorate(&self, msg: &dc_core::Message, _ctx: &EventCtx, out: &mut Decorations) {
+    fn decorate(&self, msg: &dc_core::Message, ctx: &EventCtx, out: &mut Decorations) {
+        let opt = |k: &str, d: bool| self.opts.read()[k].as_bool().unwrap_or(d);
+        if opt("ignoreSelf", false) && ctx.me == Some(msg.author.id) {
+            return;
+        }
         out.deleted |= self.deleted.read().contains(&msg.id);
-        if let Some(h) = self.edits.read().get(&msg.id) {
-            out.edit_history = h.clone();
+        if opt("logEdits", true) {
+            if let Some(h) = self.edits.read().get(&msg.id) {
+                out.edit_history = h.clone();
+            }
         }
     }
 }
@@ -279,13 +333,61 @@ impl Plugin for NoBlockedMessages {
 
 // ── VolumeBooster ───────────────────────────────────────────────────────────
 
-pub struct VolumeBooster;
+#[derive(Default)]
+pub struct VolumeBooster {
+    max: RwLock<Option<u32>>,
+}
 impl Plugin for VolumeBooster {
     fn meta(&self) -> Meta {
-        meta("VolumeBooster", "Volume Booster", "Lets you turn people up past 200% (to 500%).", Category::Voice, false)
+        meta("VolumeBooster", "Volume Booster", "Lets you turn people up past 200%.", Category::Voice, false)
+    }
+    fn options(&self) -> Vec<PluginOption> {
+        vec![PluginOption { key: "max", label: "Maximum volume", note: "", kind: OptionKind::Choice(vec![("300", "300%"), ("500", "500%"), ("1000", "1000%")], "500") }]
+    }
+    fn settings(&self) -> Value {
+        match *self.max.read() {
+            Some(m) => json!({ "max": m.to_string() }),
+            None => Value::Null,
+        }
+    }
+    fn set_settings(&self, v: &Value) {
+        *self.max.write() = v["max"].as_str().and_then(|m| m.parse().ok());
     }
     fn max_user_volume(&self) -> Option<u32> {
-        Some(500)
+        Some(self.max.read().unwrap_or(500))
+    }
+}
+
+// ── Translate ───────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct Translate {
+    target: RwLock<Option<String>>,
+}
+
+impl Plugin for Translate {
+    fn meta(&self) -> Meta {
+        meta("Translate", "Translate", "Adds Translate to message menus (Google Translate).", Category::Utility, false)
+    }
+    fn options(&self) -> Vec<PluginOption> {
+        vec![PluginOption {
+            key: "target",
+            label: "Translate into",
+            note: "",
+            kind: OptionKind::Choice(
+                vec![("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"), ("it", "Italian"), ("pt", "Portuguese"), ("ru", "Russian"), ("ja", "Japanese"), ("ko", "Korean"), ("zh-CN", "Chinese")],
+                "en",
+            ),
+        }]
+    }
+    fn settings(&self) -> Value {
+        match self.target.read().as_ref() {
+            Some(t) => json!({ "target": t }),
+            None => Value::Null,
+        }
+    }
+    fn set_settings(&self, v: &Value) {
+        *self.target.write() = v["target"].as_str().map(String::from);
     }
 }
 

@@ -175,10 +175,19 @@ pub fn builtin() -> Vec<Theme> {
         theme!("gruvbox", "Gruvbox", "Retro warm earth tones", [0x1d2021, 0x252423, 0x282828, 0x3c3836, 0x3c3836, 0xebdbb2, 0xa89984, 0xfbf1c7, 0xd65d0e]),
         theme!("tokyo", "Tokyo Night", "Neon-lit city blues", [0x16161e, 0x1a1b26, 0x1e2030, 0x292e42, 0x24283b, 0xc0caf5, 0x8089b3, 0xe0e6ff, 0x5a7ee0]),
         theme!("rosepine", "Rosé Pine", "Muted, cozy and calm", [0x111019, 0x191724, 0x1f1d2e, 0x26233a, 0x26233a, 0xe0def4, 0x908caa, 0xffffff, 0xb4637a]),
-        theme!("solarized", "Solarized", "Low-glare teal dark", [0x00212b, 0x00262f, 0x002b36, 0x073642, 0x073642, 0xa3b1b1, 0x76878d, 0xeee8d5, 0x268bd2]),
+        theme!("solarized", "Solarized", "Low-glare teal dark", [0x00212b, 0x00262f, 0x002b36, 0x073642, 0x073642, 0xc3cfcf, 0x7f9096, 0xeee8d5, 0x268bd2]),
         theme!("forest", "Forest", "Deep greens, easy on the eyes", [0x0f1712, 0x131d17, 0x16221a, 0x1e2d23, 0x203026, 0xd6e4d9, 0x8aa393, 0xf1f8f2, 0x3a9a68]),
         theme!("sakura", "Sakura", "Dusky plum with cherry blossom", [0x1a1216, 0x21171c, 0x251a20, 0x31232a, 0x33242c, 0xf3e3ea, 0xb393a3, 0xfff4f8, 0xe05a96]),
         theme!("graphite", "Graphite", "Pure monochrome, no color", [0x101010, 0x161616, 0x1a1a1a, 0x222222, 0x242424, 0xe2e2e2, 0x8c8c8c, 0xffffff, 0x6e6e6e]),
+        theme!("ocean", "Ocean", "Deep sea teal and blue", [0x06141b, 0x0a1d27, 0x0d2430, 0x123241, 0x143545, 0xd3e6ee, 0x7f9caa, 0xf0fbff, 0x1fb6c9]),
+        theme!("crimson", "Crimson", "Near-black with a blood red accent", [0x0e0a0b, 0x150f10, 0x1a1213, 0x24191a, 0x261a1c, 0xead9db, 0x9c8285, 0xfff3f4, 0xe0344a]),
+        theme!("mint", "Mint", "Cool charcoal with fresh mint", [0x101614, 0x151d1a, 0x18221e, 0x1f2c27, 0x21302a, 0xd8ebe3, 0x86a397, 0xf2fffa, 0x3ddc97]),
+        theme!("cyber", "Cyberpunk", "Neon magenta and cyan on ink", [0x0a0612, 0x100a1c, 0x140d22, 0x1c1330, 0x1e1434, 0xe4dcff, 0x8f83b8, 0xffffff, 0xff2bd6]),
+        theme!("coffee", "Coffee", "Roasted browns and cream", [0x16110d, 0x1d1712, 0x221b15, 0x2d241c, 0x30261e, 0xeadccb, 0xa8957f, 0xfff6ea, 0xc8894a]),
+        theme!("aurora", "Aurora", "Night sky with northern-light green", [0x0b0f1a, 0x0f1524, 0x121a2b, 0x18223a, 0x1a253d, 0xd6e2f5, 0x8494b3, 0xf3f8ff, 0x58e0a6]),
+        theme!("light", "Light", "Discord's light theme", [0xe3e5e8, 0xf2f3f5, 0xffffff, 0xebedef, 0xebedef, 0x313338, 0x5c5e66, 0x060607, 0x5865f2]),
+        theme!("paper", "Paper", "Warm off-white, easy reading", [0xe6dfd3, 0xf0eadf, 0xfaf6ee, 0xebe4d7, 0xece5d8, 0x3b352c, 0x7a7062, 0x1d1913, 0xb4652d]),
+        theme!("snow", "Snow", "Crisp white with a blue accent", [0xdde3ea, 0xeef2f6, 0xffffff, 0xe7ecf2, 0xe9eef3, 0x26303b, 0x66717e, 0x0b1118, 0x2f7de1]),
     ]
 }
 
@@ -200,6 +209,35 @@ pub fn load_all(dir: &Path) -> Vec<Theme> {
     all
 }
 
+pub fn is_builtin(id: &str) -> bool {
+    builtin().iter().any(|t| t.id == id)
+}
+
+/// Save a custom theme as `<dir>/<id>.json`.
+pub fn save_user(dir: &Path, theme: &Theme) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let text = serde_json::to_string_pretty(theme).map_err(std::io::Error::other)?;
+    std::fs::write(dir.join(format!("{}.json", theme.id)), text)
+}
+
+pub fn delete_user(dir: &Path, id: &str) {
+    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+}
+
+/// A file-safe id from a theme name.
+pub fn slug(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() { "custom".into() } else { format!("custom-{s}") }
+}
+
+impl Palette {
+    /// Is this a light theme? (by chat background brightness)
+    pub fn is_light(&self) -> bool {
+        self.base2.luminance() > 0.5
+    }
+}
+
 pub fn find<'a>(themes: &'a [Theme], id: &str) -> &'a Theme {
     themes.iter().find(|t| t.id == id).unwrap_or(&themes[0])
 }
@@ -209,13 +247,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sixteen_builtins_with_unique_ids() {
+    fn builtins_have_unique_ids_and_readable_text() {
         let t = builtin();
-        assert_eq!(t.len(), 16);
+        assert_eq!(t.len(), 25);
         let mut ids: Vec<_> = t.iter().map(|t| t.id.clone()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 16);
+        assert_eq!(ids.len(), 25);
+        // Text must contrast with the chat background in every theme.
+        for th in &t {
+            let (a, b) = (th.palette.text.luminance(), th.palette.base2.luminance());
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio > 7.0, "{} contrast {ratio}", th.id);
+        }
+    }
+
+    #[test]
+    fn save_and_delete_user_theme() {
+        let dir = std::env::temp_dir().join(format!("dc-themes-save-{}", std::process::id()));
+        let mut t = builtin()[0].clone();
+        t.id = slug("My Cool Theme!");
+        assert_eq!(t.id, "custom-my-cool-theme");
+        save_user(&dir, &t).unwrap();
+        assert!(load_all(&dir).iter().any(|x| x.id == t.id));
+        delete_user(&dir, &t.id);
+        assert!(!load_all(&dir).iter().any(|x| x.id == t.id));
+        std::fs::remove_dir_all(dir).ok();
+        assert!(builtin()[17].palette.is_light() || builtin().iter().any(|x| x.palette.is_light()));
     }
 
     #[test]
@@ -234,7 +292,7 @@ mod tests {
         std::fs::write(dir.join("drift.json"), serde_json::to_string(&t).unwrap()).unwrap();
         let all = load_all(&dir);
         assert_eq!(find(&all, "drift").name, "My Drift");
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), builtin().len());
         std::fs::remove_dir_all(dir).ok();
     }
 

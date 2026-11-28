@@ -22,6 +22,7 @@ pub fn custom_tag(name: &str, id: u64, animated: bool) -> String {
 }
 
 pub fn custom_url(id: u64, animated: bool, size: u32) -> String {
+    let animated = animated && crate::config::Settings::with(|s| s.animate_emoji);
     format!("https://cdn.discordapp.com/emojis/{id}.{}?size={size}", if animated { "gif" } else { "webp" })
 }
 
@@ -60,5 +61,47 @@ mod tests {
         v.sort();
         v.dedup();
         assert_eq!(v.len(), COMMON.len());
+    }
+}
+
+/// Turn classic emoticons typed as their own word into emoji (`:)` → 🙂).
+/// Leaves messages with code in them alone.
+pub fn convert_emoticons(text: &str) -> String {
+    if text.contains('`') {
+        return text.to_string();
+    }
+    const MAP: &[(&str, &str)] = &[
+        (":)", "🙂"), (":-)", "🙂"), (":D", "😄"), (":-D", "😄"), (":(", "🙁"), (":-(", "🙁"), (";)", "😉"), (";-)", "😉"),
+        (":P", "😛"), (":p", "😛"), (":O", "😮"), (":o", "😮"), (":'(", "😢"), ("xD", "😆"), ("XD", "😆"), (":|", "😐"),
+        ("<3", "❤️"), ("</3", "💔"), (":/", "😕"), ("B)", "😎"), (">:(", "😠"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        match MAP.iter().find(|(k, _)| *k == word.as_str()) {
+            Some((_, e)) => out.push_str(e),
+            None => out.push_str(word),
+        }
+        word.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        } else {
+            word.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod emoticon_tests {
+    #[test]
+    fn converts_only_whole_words() {
+        assert_eq!(super::convert_emoticons("hi :) there <3"), "hi 🙂 there ❤️");
+        assert_eq!(super::convert_emoticons("https://x.com/:)"), "https://x.com/:)");
+        assert_eq!(super::convert_emoticons("`:)`"), "`:)`");
     }
 }

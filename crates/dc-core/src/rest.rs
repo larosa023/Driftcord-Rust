@@ -319,6 +319,23 @@ impl Rest {
         Ok(())
     }
 
+    /// Devices logged in to your account.
+    pub async fn sessions(&self) -> Result<Vec<Value>, RestError> {
+        let v: Value = self.get("/auth/sessions").await?;
+        Ok(v["user_sessions"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn logout_sessions(&self, id_hashes: &[String]) -> Result<(), RestError> {
+        self.send(Method::POST, "/auth/sessions/logout", |b| b.json(&json!({ "session_id_hashes": id_hashes }))).await?;
+        Ok(())
+    }
+
+    /// Fetch one message by id (for link previews).
+    pub async fn message(&self, channel: Snowflake, id: Snowflake) -> Result<Option<Message>, RestError> {
+        let v: Vec<Message> = self.get(&format!("/channels/{channel}/messages?limit=1&around={id}")).await?;
+        Ok(v.into_iter().find(|m| m.id == id))
+    }
+
     /// Recent messages that mention you.
     pub async fn mentions(&self) -> Result<Vec<Message>, RestError> {
         self.get("/users/@me/mentions?limit=25&roles=true&everyone=true").await

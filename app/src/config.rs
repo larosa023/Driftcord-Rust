@@ -60,6 +60,56 @@ pub struct Settings {
     pub status: String,
     #[serde(default)]
     pub custom_status: String,
+    // ── Chat ──
+    #[serde(default)]
+    pub time_24h: bool,
+    #[serde(default = "default_true")]
+    pub show_embeds: bool,
+    #[serde(default = "default_true")]
+    pub inline_media: bool,
+    #[serde(default = "default_true")]
+    pub show_reactions: bool,
+    #[serde(default)]
+    pub reveal_spoilers: bool,
+    #[serde(default = "default_true")]
+    pub convert_emoticons: bool,
+    #[serde(default = "default_true")]
+    pub animate_emoji: bool,
+    #[serde(default = "default_true")]
+    pub role_colors: bool,
+    #[serde(default = "default_true")]
+    pub show_typing: bool,
+    /// Chat text size in px (12–20).
+    #[serde(default = "default_chat_size")]
+    pub chat_font_size: f32,
+    /// Gap between message groups in px.
+    #[serde(default = "default_spacing")]
+    pub message_spacing: f32,
+    // ── Accessibility ──
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
+    pub underline_links: bool,
+    // ── Streamer mode ──
+    #[serde(default)]
+    pub streamer_mode: bool,
+    // ── Notifications ──
+    #[serde(default = "default_true")]
+    pub message_sound: bool,
+    #[serde(default = "default_true")]
+    pub voice_sounds: bool,
+    #[serde(default)]
+    pub notify_all_dms_only: bool,
+    // ── Layout ──
+    #[serde(default = "default_true")]
+    pub show_member_list: bool,
+    #[serde(default)]
+    pub hide_muted_channels: bool,
+    /// server id → last channel id (KeepCurrentChannel plugin)
+    #[serde(default)]
+    pub last_channels: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub last_guild: Option<String>,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
@@ -75,6 +125,12 @@ fn default_true() -> bool {
 fn default_status() -> String {
     "online".into()
 }
+fn default_chat_size() -> f32 {
+    15.0
+}
+fn default_spacing() -> f32 {
+    16.0
+}
 fn default_sensitivity() -> f32 {
     0.01
 }
@@ -89,7 +145,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    fn path() -> PathBuf {
+    pub(crate) fn path() -> PathBuf {
         data_dir().join("settings.json")
     }
 
@@ -107,6 +163,18 @@ impl Settings {
     /// Current settings (read from disk once, then kept in memory).
     pub fn load() -> Self {
         Self::cache().read().clone()
+    }
+
+    /// Change settings in place and save.
+    pub fn update(f: impl FnOnce(&mut Settings)) {
+        let mut s = Self::load();
+        f(&mut s);
+        s.save();
+    }
+
+    /// Read one value without cloning everything.
+    pub fn with<R>(f: impl FnOnce(&Settings) -> R) -> R {
+        f(&Self::cache().read())
     }
 
     pub fn save(&self) {

@@ -64,25 +64,42 @@ pub fn render_token(tok: &str, state: &State, guild: Option<Snowflake>) -> Optio
     None
 }
 
-/// "Today at 3:04 PM", "Yesterday at …", or a date.
-pub fn timestamp(id: Snowflake) -> String {
-    let Some(dt) = DateTime::from_timestamp_millis(id.timestamp_ms() as i64) else { return String::new() };
-    let dt = dt.with_timezone(&Local);
+fn time_fmt() -> &'static str {
+    if crate::config::Settings::with(|s| s.time_24h) { "%H:%M" } else { "%-I:%M %p" }
+}
+
+fn when(dt: DateTime<Local>) -> String {
     let today = Local::now().date_naive();
     let day = dt.date_naive();
-    let time = dt.format("%-I:%M %p");
+    let time = dt.format(time_fmt());
     if day == today {
         format!("Today at {time}")
     } else if Some(day) == today.pred_opt() {
         format!("Yesterday at {time}")
     } else {
-        dt.format("%m/%d/%Y %-I:%M %p").to_string()
+        format!("{} {time}", dt.format("%m/%d/%Y"))
     }
+}
+
+/// "Today at 3:04 PM", "Yesterday at …", or a date.
+pub fn timestamp(id: Snowflake) -> String {
+    let Some(dt) = DateTime::from_timestamp_millis(id.timestamp_ms() as i64) else { return String::new() };
+    when(dt.with_timezone(&Local))
+}
+
+/// Same as [`timestamp`], for an ISO 8601 time string.
+pub fn timestamp_iso(s: &str) -> String {
+    DateTime::parse_from_rfc3339(s).map(|d| when(d.with_timezone(&Local))).unwrap_or_default()
+}
+
+/// The current time, as chat shows it.
+pub fn short_time_now() -> String {
+    Local::now().format(time_fmt()).to_string()
 }
 
 pub fn short_time(id: Snowflake) -> String {
     DateTime::from_timestamp_millis(id.timestamp_ms() as i64)
-        .map(|d| d.with_timezone(&Local).format("%-I:%M %p").to_string())
+        .map(|d| d.with_timezone(&Local).format(time_fmt()).to_string())
         .unwrap_or_default()
 }
 

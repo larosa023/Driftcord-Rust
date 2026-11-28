@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Category {
     Chat,
     Privacy,
@@ -54,8 +54,32 @@ pub struct Decorations {
     pub badges: Vec<String>,
 }
 
+/// A setting a plugin exposes in Settings → Plugins.
+#[derive(Debug, Clone)]
+pub enum OptionKind {
+    Bool(bool),
+    /// (value, label) choices and the default value.
+    Choice(Vec<(&'static str, &'static str)>, &'static str),
+    /// Free text; `multiline` for rule lists. Default value.
+    Text { default: &'static str, multiline: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginOption {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub note: &'static str,
+    pub kind: OptionKind,
+}
+
 pub trait Plugin: Send + Sync {
     fn meta(&self) -> Meta;
+
+    /// Options shown in the plugin's settings panel. Values are stored in the
+    /// plugin's settings object under each option's key.
+    fn options(&self) -> Vec<PluginOption> {
+        vec![]
+    }
 
     /// Inspect/modify an incoming gateway event. Return `false` to swallow it.
     fn on_event(&self, _name: &str, _data: &mut Value, _ctx: &EventCtx) -> bool {
@@ -158,12 +182,77 @@ impl Registry {
         self.save();
     }
 
+    pub fn options(&self, id: &str) -> Vec<PluginOption> {
+        self.plugins.iter().find(|p| p.meta().id == id).map(|p| p.options()).unwrap_or_default()
+    }
+
+    /// Current value of a plugin option (falls back to its default).
+    pub fn option(&self, id: &str, key: &str) -> Value {
+        let stored = self.plugins.iter().find(|p| p.meta().id == id).map(|p| p.settings()).unwrap_or(Value::Null);
+        let stored = if stored.is_null() { self.saved.read().settings.get(id).cloned().unwrap_or(Value::Null) } else { stored };
+        if !stored[key].is_null() {
+            return stored[key].clone();
+        }
+        match self.options(id).into_iter().find(|o| o.key == key).map(|o| o.kind) {
+            Some(OptionKind::Bool(b)) => Value::Bool(b),
+            Some(OptionKind::Choice(_, d)) => Value::String(d.into()),
+            Some(OptionKind::Text { default, .. }) => Value::String(default.into()),
+            None => Value::Null,
+        }
+    }
+
+    pub fn option_bool(&self, id: &str, key: &str) -> bool {
+        self.option(id, key).as_bool().unwrap_or(false)
+    }
+
+    pub fn option_str(&self, id: &str, key: &str) -> String {
+        self.option(id, key).as_str().unwrap_or_default().to_string()
+    }
+
+    /// Change one option and save.
+    pub fn set_option(&self, id: &str, key: &str, value: Value) {
+        let mut cur = self.plugins.iter().find(|p| p.meta().id == id).map(|p| p.settings()).unwrap_or(Value::Null);
+        if cur.is_null() {
+            cur = self.saved.read().settings.get(id).cloned().unwrap_or_else(|| Value::Object(Default::default()));
+        }
+        if !cur.is_object() {
+            cur = Value::Object(Default::default());
+        }
+        cur[key] = value;
+        self.set_settings(id, cur);
+    }
+
     pub fn set_settings(&self, id: &str, v: Value) {
         if let Some(p) = self.plugins.iter().find(|p| p.meta().id == id) {
             p.set_settings(&v);
         }
         self.saved.write().settings.insert(id.to_string(), v);
         self.save();
+    }
+
+    /// Everything saved (switches + options), for backups.
+    pub fn export(&self) -> Value {
+        let mut s = self.saved.read().clone();
+        for p in &self.plugins {
+            let v = p.settings();
+            if !v.is_null() {
+                s.settings.insert(p.meta().id.to_string(), v);
+            }
+        }
+        serde_json::to_value(s).unwrap_or(Value::Null)
+    }
+
+    /// Restore a backup made with [`Registry::export`].
+    pub fn import(&self, v: &Value) -> Result<(), String> {
+        let s: Saved = serde_json::from_value(v.clone()).map_err(|e| format!("That backup's plugin section is damaged: {e}"))?;
+        for p in &self.plugins {
+            if let Some(v) = s.settings.get(p.meta().id) {
+                p.set_settings(v);
+            }
+        }
+        *self.saved.write() = s;
+        self.save();
+        Ok(())
     }
 
     pub fn set_context(&self, ctx: EventCtx) {
@@ -260,6 +349,19 @@ mod tests {
         let r = Registry::new(None);
         assert!(r.is_enabled("MessageClickActions"));
         assert!(!r.is_enabled("SilentTyping"));
+    }
+
+    #[test]
+    fn options_default_and_set() {
+        let r = Registry::new(None);
+        assert_eq!(r.option_str("Translate", "target"), "en");
+        r.set_option("Translate", "target", Value::String("es".into()));
+        assert_eq!(r.option_str("Translate", "target"), "es");
+        r.set_option("TextReplace", "rules", Value::String("brb => be right back".into()));
+        let mut m = Outgoing { content: "brb".into(), ..Default::default() };
+        r.set_enabled("TextReplace", true);
+        r.before_send(&mut m);
+        assert_eq!(m.content, "be right back");
     }
 
     #[test]

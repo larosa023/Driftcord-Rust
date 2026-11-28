@@ -34,6 +34,8 @@ pub struct SettingsView {
     devices: Option<(Vec<String>, Vec<String>)>,
     rest: Option<dc_core::rest::Rest>,
     me: Option<dc_core::User>,
+    update_status: Option<SharedString>,
+    update_ready: bool,
     display_name: gpui::Entity<crate::input::TextInput>,
     bio: gpui::Entity<crate::input::TextInput>,
 }
@@ -50,7 +52,7 @@ impl SettingsView {
             i
         });
         let bio = cx.new(|cx| crate::input::TextInput::new(cx, "Tell people about yourself").multiline());
-        Self { plugins, tab: Tab::Account, settings: Settings::load(), notice: None, devices: None, rest, me, display_name, bio }
+        Self { plugins, tab: Tab::Account, settings: Settings::load(), notice: None, devices: None, rest, me, display_name, bio, update_status: None, update_ready: false }
     }
 
     fn save_profile(&mut self, cx: &mut Context<Self>) {
@@ -494,6 +496,38 @@ impl SettingsView {
             .child(div().text_sm().text_color(c(t.muted)).child("Shortcuts that work anywhere in Windows: Ctrl+Shift+M mute, Ctrl+Shift+D deafen."))
     }
 
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        self.update_status = Some("Checking…".into());
+        self.update_ready = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r: Result<Option<String>, String> = crate::runtime::spawn(async {
+                let http = reqwest::Client::new();
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                match dc_updater::check(&http, env!("CARGO_PKG_VERSION")).await.map_err(|e| e.to_string())? {
+                    None => Ok(None),
+                    Some(up) => {
+                        dc_updater::download(&http, &up, &exe).await.map_err(|e| e.to_string())?;
+                        Ok(Some(up.version.to_string()))
+                    }
+                }
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(None) => this.update_status = Some("You're on the latest version.".into()),
+                    Ok(Some(v)) => {
+                        this.update_status = Some(format!("Driftcord {v} is downloaded and ready.").into());
+                        this.update_ready = true;
+                    }
+                    Err(e) => this.update_status = Some(format!("Couldn't check for updates: {e}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let auto = self.settings.auto_update;
@@ -502,7 +536,18 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .child(section_title("Updates", cx))
-            .child(div().text_color(c(t.text)).child(format!("Driftcord {}", env!("CARGO_PKG_VERSION"))))
+            .child(div().text_color(c(t.text)).child(format!("You have Driftcord {}", env!("CARGO_PKG_VERSION"))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(ui::button("check-updates", "Check for updates", cx).w(px(180.)).on_click(cx.listener(|this, _, _, cx| this.check_updates(cx))))
+                    .when(self.update_ready, |d| {
+                        d.child(ui::button("restart-now", "Restart now", cx).w(px(140.)).bg(c(t.success)).on_click(|_, _, cx| crate::main_view::restart_into_update(cx)))
+                    }),
+            )
+            .children(self.update_status.clone().map(|s| div().text_sm().text_color(c(t.muted)).child(s)))
             .child(
                 div()
                     .flex()

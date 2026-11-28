@@ -140,3 +140,47 @@ pub fn icon_button(
         .child(gpui::svg().path(icon.path()).size(px(20.)).text_color(c(color)))
         .tooltip(tooltip(tip))
 }
+
+/// Our own title bar (the window has no native one), Discord-style.
+pub fn title_bar(center: Option<gpui::AnyElement>, cx: &App) -> impl IntoElement {
+    use gpui::WindowControlArea;
+    let t = crate::theme::tokens(cx);
+    let control = |id: &'static str, icon: crate::icons::Icon, area: WindowControlArea, danger: bool| {
+        let hover = if danger { dc_themes::Color(0xe81123) } else { t.hover };
+        div()
+            .id(id)
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(crate::theme::c(t.muted))
+            .hover(move |d| d.bg(crate::theme::c(hover)).text_color(gpui::white()))
+            .window_control_area(area)
+            .child(gpui::svg().path(icon.path()).size(px(14.)).text_color(crate::theme::c(t.muted)))
+    };
+    div()
+        .h(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .bg(crate::theme::c(t.rail))
+        .child(
+            div()
+                .id("drag")
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .window_control_area(WindowControlArea::Drag)
+                .child(gpui::img(std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, include_bytes!("../../assets/driftcord-256.png").to_vec()))).size(px(16.)))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(crate::theme::c(t.muted)).child("Driftcord"))
+                .child(div().flex_1().flex().justify_center().children(center)),
+        )
+        .child(control("min", crate::icons::Icon::minimize, WindowControlArea::Min, false))
+        .child(control("max", crate::icons::Icon::maximize, WindowControlArea::Max, false))
+        .child(control("close", crate::icons::Icon::close, WindowControlArea::Close, true))
+}
+

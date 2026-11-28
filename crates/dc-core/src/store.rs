@@ -61,12 +61,35 @@ pub struct State {
     /// Muted servers and channels.
     pub muted_guilds: std::collections::HashSet<Snowflake>,
     pub muted_channels: std::collections::HashSet<Snowflake>,
+    /// user → what they're doing ("Playing Forza Horizon 6", custom status…)
+    pub activity: HashMap<Snowflake, String>,
     /// user → platforms they're online on ("desktop", "mobile", "web")
     pub client_status: HashMap<Snowflake, Vec<String>>,
     /// user → when you became friends (ISO 8601)
     pub friends_since: HashMap<Snowflake, String>,
     /// guild → member list rows (from GUILD_MEMBER_LIST_UPDATE)
     pub member_lists: HashMap<Snowflake, Vec<Option<ListItem>>>,
+}
+
+/// One line describing a presence's activities, Discord-style.
+pub fn activity_text(activities: &Value) -> Option<String> {
+    let list = activities.as_array()?;
+    // Prefer a game/stream/music over a custom status.
+    let pick = list.iter().find(|a| a["type"].as_u64() != Some(4)).or_else(|| list.first())?;
+    let name = pick["name"].as_str().unwrap_or_default();
+    let text = match pick["type"].as_u64().unwrap_or(0) {
+        0 => format!("Playing {name}"),
+        1 => format!("Streaming {}", pick["details"].as_str().unwrap_or(name)),
+        2 => format!("Listening to {name}"),
+        3 => format!("Watching {name}"),
+        4 => {
+            let emoji = pick["emoji"]["name"].as_str().filter(|_| pick["emoji"]["id"].is_null()).map(|e| format!("{e} ")).unwrap_or_default();
+            format!("{emoji}{}", pick["state"].as_str().unwrap_or_default()).trim().to_string()
+        }
+        5 => format!("Competing in {name}"),
+        _ => name.to_string(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 impl State {
@@ -405,6 +428,9 @@ impl Store {
                         if let Some(cs) = p["client_status"].as_object() {
                             s.client_status.insert(id, cs.keys().cloned().collect());
                         }
+                        if let Some(a) = activity_text(&p["activities"]) {
+                            s.activity.insert(id, a);
+                        }
                     }
                 }
                 Change::Relationships
@@ -584,6 +610,10 @@ impl Store {
                 if let Some(cs) = d["client_status"].as_object() {
                     s.client_status.insert(uid, cs.keys().cloned().collect());
                 }
+                match activity_text(&d["activities"]) {
+                    Some(a) => s.activity.insert(uid, a),
+                    None => s.activity.remove(&uid),
+                };
                 Change::Presence(uid)
             }
             "MESSAGE_ACK" => {
@@ -628,6 +658,10 @@ impl Store {
                     s.users.insert(id, user);
                     let status = serde_json::from_value(m["presence"]["status"].clone()).unwrap_or_default();
                     s.presence.insert(id, status);
+                    match activity_text(&m["presence"]["activities"]) {
+                        Some(a) => s.activity.insert(id, a),
+                        None => s.activity.remove(&id),
+                    };
                     Some(ListItem::Member {
                         user: id,
                         nick: m["nick"].as_str().map(String::from),
@@ -870,6 +904,17 @@ mod tests {
         let s = st.read();
         let poll = s.messages[&Snowflake(101)][0].poll.clone().unwrap();
         assert_eq!(poll.count(1), (1, true));
+    }
+
+    #[test]
+    fn activity_lines() {
+        assert_eq!(activity_text(&json!([{ "type": 0, "name": "Forza Horizon 6" }])).unwrap(), "Playing Forza Horizon 6");
+        assert_eq!(
+            activity_text(&json!([{ "type": 4, "name": "Custom Status", "state": "busy", "emoji": { "name": "🔥" } }, { "type": 2, "name": "Spotify" }])).unwrap(),
+            "Listening to Spotify"
+        );
+        assert_eq!(activity_text(&json!([{ "type": 4, "name": "Custom Status", "state": "afk" }])).unwrap(), "afk");
+        assert!(activity_text(&json!([])).is_none());
     }
 
     #[test]

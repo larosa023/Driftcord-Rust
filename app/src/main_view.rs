@@ -2021,7 +2021,7 @@ impl MainView {
                                 .gap_3()
                                 .mx_2()
                                 .px_2()
-                                .py_1()
+                                .h(px(44.))
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(c(t.hover)))
@@ -2032,7 +2032,15 @@ impl MainView {
                                         .child(ui::avatar(avatar, 32.))
                                         .child(div().absolute().bottom_0().right_0().child(status_dot(*status, cx))),
                                 )
-                                .child(div().flex_1().truncate().text_color(c(color.map(dc_themes::Color).unwrap_or(t.muted))).child(name))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(c(color.map(dc_themes::Color).unwrap_or(t.text))).child(name))
+                                        .children(s.activity.get(user).map(|a| div().truncate().text_xs().text_color(c(t.muted)).child(a.clone()))),
+                                )
                                 .when(platforms, |d| {
                                     let icons: String = s
                                         .client_status
@@ -2763,45 +2771,89 @@ impl MainView {
             }
             (!parts.is_empty()).then(|| parts.join(" · "))
         });
+        let pill = |id: &'static str, icon: Icon, tip: &'static str, on: bool, cx: &App| {
+            let t = tokens(cx);
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if on { ca(t.success, 0.25) } else { c(t.surface).into() })
+                .hover(move |d| d.bg(c(t.hover)))
+                .child(icons::icon(icon, 18., c(if on { t.success } else { t.header })))
+                .tooltip(ui::tooltip(tip))
+        };
+        let live = self.going_live.is_some();
+        let cam = v.camera_on;
+        let ns = crate::config::Settings::load().noise_suppression;
+        let channel = v.channel;
         Some(
             div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_2()
                 .px_2()
-                .py_2()
+                .pt_2()
+                .pb_2()
                 .border_b_1()
                 .border_color(c(t.border))
                 .bg(c(t.rail.mix(t.sidebar, 0.5)))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(color)).child(label))
-                        .child(div().text_xs().text_color(c(t.muted)).truncate().child(place))
-                        .when_some(extra, |d, e| d.child(div().text_xs().text_color(c(t.muted)).truncate().child(e))),
+                        .items_center()
+                        .gap_2()
+                        .child(icons::icon(Icon::volume, 18., c(color)))
+                        .child(
+                            div()
+                                .id("voice-where")
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .cursor_pointer()
+                                .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(c(color)).child(label))
+                                .child(div().text_xs().text_color(c(t.muted)).truncate().hover(|d| d.underline()).child(place))
+                                .when_some(extra, |d, e| d.child(div().text_xs().text_color(c(t.muted)).truncate().child(e)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.channel = Some(channel);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            ui::icon_button("leave-voice", Icon::phone_off, "Disconnect", Some(t.danger), cx)
+                                .on_click(cx.listener(|this, _, _, cx| this.leave_voice(cx))),
+                        ),
                 )
-                .child({
-                    let on = v.camera_on;
-                    ui::icon_button("camera", if on { Icon::video } else { Icon::video_off }, if on { "Turn Off Camera" } else { "Turn On Camera" }, on.then_some(t.success), cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx)))
-                })
-                .child({
-                    let live = self.going_live.is_some();
-                    ui::icon_button("go-live", Icon::monitor_up, if live { "Stop Streaming" } else { "Share Your Screen" }, live.then_some(t.danger), cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(pill("camera", if cam { Icon::video } else { Icon::video_off }, if cam { "Turn Off Camera" } else { "Turn On Camera" }, cam, cx).on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx))))
+                        .child(pill("go-live", Icon::monitor_up, if live { "Stop Streaming" } else { "Share Your Screen" }, live, cx).on_click(cx.listener(move |this, _, _, cx| {
                             if live {
                                 this.stop_go_live(cx)
                             } else {
                                 this.open_picker(cx)
                             }
-                        }))
-                })
-                .child(
-                    ui::icon_button("leave-voice", Icon::phone_off, "Disconnect", Some(t.danger), cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.leave_voice(cx))),
+                        })))
+                        .child(pill("noise", Icon::mic, if ns { "Noise Suppression: On" } else { "Noise Suppression: Off" }, ns, cx).on_click(cx.listener(|this, _, _, cx| {
+                            let mut st = crate::config::Settings::load();
+                            st.noise_suppression = !st.noise_suppression;
+                            st.save();
+                            if let Some(h) = this.voice.as_ref().and_then(|v| v.handle.as_ref()) {
+                                h.set_noise_suppression(st.noise_suppression);
+                            }
+                            cx.notify();
+                        })))
+                        .child(pill("call-view", Icon::users, "Open Call", false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                            this.channel = Some(channel);
+                            cx.notify();
+                        }))),
                 )
                 .into_any_element(),
         )
@@ -2821,8 +2873,9 @@ impl MainView {
             let unread = !muted && s.guild_channels(id).iter().any(|c| s.is_unread(c) && !s.is_muted(c));
             let mentions: u32 = s.channels.values().filter(|c| c.guild_id == Some(id)).filter_map(|c| s.mentions.get(&c.id)).sum();
             let icon: AnyElement = match g.icon_url(96) {
-                Some(url) => img(url).size_full().into_any_element(),
-                None => div().text_color(c(t.text)).text_sm().child(ui::initials(&g.name)).into_any_element(),
+                // Images aren't clipped by their parent's corners, so round them directly.
+                Some(url) => img(url).size(px(48.)).rounded(px(if selected { 16. } else { 24. })).into_any_element(),
+                None => div().text_color(c(t.text)).text_sm().font_weight(FontWeight::SEMIBOLD).child(ui::initials(&g.name)).into_any_element(),
             };
             rail_item(("guild", id.0), icon, selected, unread, mentions, cx)
                 .tooltip(ui::tooltip(g.name.clone()))
@@ -2847,9 +2900,21 @@ impl MainView {
                         .flat_map(|g| s.channels.values().filter(move |c| c.guild_id == Some(g.id)))
                         .filter_map(|c| s.mentions.get(&c.id))
                         .sum();
-                    let preview = div().size_full().p(px(6.)).flex().flex_wrap().gap(px(2.)).children(members.iter().take(4).map(|g| {
-                        div().size(px(16.)).rounded_md().overflow_hidden().bg(c(t.surface)).children(g.icon_url(32).map(|u| img(u).size_full()))
-                    }));
+                    let preview = div()
+                        .size(px(48.))
+                        .rounded(px(16.))
+                        .bg(ca(color, 0.35))
+                        .p(px(5.))
+                        .flex()
+                        .flex_wrap()
+                        .content_start()
+                        .gap(px(2.))
+                        .children(members.iter().take(4).map(|g| -> AnyElement {
+                            match g.icon_url(32) {
+                                Some(u) => img(u).size(px(18.)).rounded_full().into_any_element(),
+                                None => div().size(px(18.)).rounded_full().bg(c(t.surface)).into_any_element(),
+                            }
+                        }));
                     let face: AnyElement = if open {
                         icons::icon(Icon::folder, 22., c(color)).into_any_element()
                     } else {
@@ -2862,7 +2927,7 @@ impl MainView {
                         .items_center()
                         .gap_2()
                         .w_full()
-                        .when(open, |d| d.py_1().bg(ca(color, 0.15)).rounded_xl())
+                        .when(open, |d| d.mx_3().w(px(56.)).py_1().bg(ca(color, 0.18)).rounded(px(16.)))
                         .child(
                             rail_item(("folder", fid as u64), face, false, false, if open { 0 } else { mentions }, cx)
                                 .tooltip(ui::tooltip(name))
@@ -3100,13 +3165,23 @@ impl MainView {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(c(t.selected)))
                         .hover(|d| d.bg(c(t.hover)))
-                        .child(ui::avatar(avatar, 32.))
+                        .child({
+                            let st = (ch.recipient_ids.len() == 1).then(|| s.presence.get(&ch.recipient_ids[0]).copied()).flatten();
+                            div().relative().child(ui::avatar(avatar, 32.)).children(st.map(|st| div().absolute().bottom(px(-2.)).right(px(-2.)).child(status_dot(st, cx))))
+                        })
                         .child(
                             div()
                                 .flex_1()
-                                .truncate()
-                                .text_color(if selected || mentions > 0 { c(t.header) } else { c(t.muted) })
-                                .child(name),
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().text_color(if selected || mentions > 0 { c(t.header) } else { c(t.muted) }).child(name))
+                                .children(
+                                    (ch.recipient_ids.len() == 1)
+                                        .then(|| s.activity.get(&ch.recipient_ids[0]).cloned())
+                                        .flatten()
+                                        .map(|a| div().truncate().text_xs().text_color(c(t.muted)).child(a)),
+                                ),
                         )
                         .when(mentions > 0, |d| d.child(mention_pill(mentions, cx)))
                         .when(pin_dms, |d| {
@@ -3159,9 +3234,18 @@ impl MainView {
                     .px_4()
                     .border_b_1()
                     .border_color(c(t.border))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(c(t.header))
-                    .child(div().flex_1().truncate().child(title))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().truncate().child(title))
+                            .when(self.guild.is_some(), |d| d.child(icons::icon(Icon::chevron_down, 16., c(t.header)))),
+                    )
                     .when_some(self.guild, |d, g| {
                         let muted = self.client.store.read().muted_guilds.contains(&g);
                         d.child(
@@ -3854,10 +3938,32 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        div()
-            .size_full()
+        // Title bar center: where you are, like Discord.
+        let center: AnyElement = {
+            let s = self.client.store.read();
+            match self.guild.and_then(|g| s.guilds.get(&g)) {
+                Some(g) => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(g.icon_url(32).map(|u| img(u).size(px(16.)).rounded(px(4.))))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(g.name.clone()))
+                    .into_any_element(),
+                None => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icons::icon(if self.channel.is_some() { Icon::message } else { Icon::users }, 14., c(t.muted)))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(if self.channel.is_some() { "Direct Messages" } else { "Friends" }))
+                    .into_any_element(),
+            }
+        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
             .flex()
-            .key_context("MainView")
             .on_action(cx.listener(Self::close_overlay))
             .on_action(cx.listener(Self::quick_switch))
             .on_action(cx.listener(|this, _: &PrevChannel, _, cx| this.step_channel(-1, cx)))
@@ -3881,7 +3987,8 @@ impl Render for MainView {
             .children(self.render_switcher(cx))
             .children(self.render_status_dialog(cx))
             .children(self.render_menu(cx))
-            .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
+            .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)));
+        div().size_full().flex().flex_col().child(ui::title_bar(Some(center), cx)).child(body)
     }
 }
 
@@ -3984,7 +4091,7 @@ fn picker_shell(id: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
 }
 
 /// Swap in the downloaded update and start it, then quit this copy.
-fn restart_into_update(cx: &mut App) {
+pub(crate) fn restart_into_update(cx: &mut App) {
     let Ok(exe) = std::env::current_exe() else { return };
     if dc_updater::apply_on_restart(&exe).is_ok() {
         let _ = std::process::Command::new(&exe).arg("--after-update").spawn();

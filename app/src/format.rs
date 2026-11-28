@@ -80,6 +80,12 @@ pub fn timestamp(id: Snowflake) -> String {
     }
 }
 
+pub fn short_time(id: Snowflake) -> String {
+    DateTime::from_timestamp_millis(id.timestamp_ms() as i64)
+        .map(|d| d.with_timezone(&Local).format("%-I:%M %p").to_string())
+        .unwrap_or_default()
+}
+
 /// Local calendar day of a message.
 pub fn day(id: Snowflake) -> chrono::NaiveDate {
     DateTime::from_timestamp_millis(id.timestamp_ms() as i64).map(|d| d.with_timezone(&Local).date_naive()).unwrap_or_default()

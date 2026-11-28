@@ -424,6 +424,82 @@ fn process_loopback(s: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Sound {
+    Message,
+    Join,
+    Leave,
+}
+
+/// Note sequence for a sound: (frequency Hz, milliseconds).
+pub fn sound_notes(s: Sound) -> &'static [(f32, u32)] {
+    match s {
+        Sound::Message => &[(880.0, 70), (1320.0, 110)],
+        Sound::Join => &[(660.0, 80), (990.0, 120)],
+        Sound::Leave => &[(990.0, 80), (660.0, 120)],
+    }
+}
+
+/// Render a sound to 48 kHz mono samples with soft fades.
+pub fn synth(s: Sound) -> Vec<f32> {
+    let mut out = Vec::new();
+    for &(f, ms) in sound_notes(s) {
+        let n = (RATE as u64 * ms as u64 / 1000) as usize;
+        for i in 0..n {
+            let env = (i.min(n - i) as f32 / 480.0).min(1.0);
+            out.push((i as f32 * f * std::f32::consts::TAU / RATE as f32).sin() * 0.18 * env);
+        }
+    }
+    out
+}
+
+/// Play a short UI sound on the default speakers (non-blocking).
+pub fn play(s: Sound) {
+    std::thread::spawn(move || {
+        let samples = synth(s);
+        let host = cpal::default_host();
+        let Some(dev) = host.default_output_device() else { return };
+        let Ok(cfg) = dev.default_output_config() else { return };
+        let ch = cfg.channels() as usize;
+        let mut conv = Converter::new(RATE, 1, cfg.sample_rate().0, ch);
+        let mut data = Vec::new();
+        conv.process(&samples, &mut data);
+        let len = data.len();
+        let data = Arc::new(Mutex::new(VecDeque::from(data)));
+        let d2 = data.clone();
+        let stream = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => dev.build_output_stream(
+                &cfg.into(),
+                move |out: &mut [f32], _: &_| {
+                    let mut q = d2.lock();
+                    for o in out.iter_mut() {
+                        *o = q.pop_front().unwrap_or(0.0);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            cpal::SampleFormat::I16 => dev.build_output_stream(
+                &cfg.into(),
+                move |out: &mut [i16], _: &_| {
+                    let mut q = d2.lock();
+                    for o in out.iter_mut() {
+                        *o = (q.pop_front().unwrap_or(0.0) * 32767.0) as i16;
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            _ => return,
+        };
+        let Ok(stream) = stream else { return };
+        let _ = stream.play();
+        let secs = len as f64 / (RATE as f64 * ch as f64) + 0.15;
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+        drop(stream);
+    });
+}
+
 /// Root-mean-square level of a frame, 0.0–1.0.
 pub fn rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {
@@ -471,6 +547,15 @@ mod tests {
             level = rms(&frame);
         }
         assert!(level < 0.02, "noise left: {level}");
+    }
+
+    #[test]
+    fn sounds_have_length_and_stay_quiet() {
+        for s in [Sound::Message, Sound::Join, Sound::Leave] {
+            let v = synth(s);
+            assert!(v.len() > 4800);
+            assert!(v.iter().all(|x| x.abs() <= 0.2));
+        }
     }
 
     #[test]

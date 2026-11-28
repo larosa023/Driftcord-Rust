@@ -124,6 +124,10 @@ pub struct MainView {
     /// Open right-click menu: where, and its items.
     menu: Option<(gpui::Point<gpui::Pixels>, Vec<MenuItem>)>,
     switcher: Option<Entity<TextInput>>,
+    /// Mentions inbox: None closed, Some(None) loading.
+    inbox: Option<Option<Vec<Message>>>,
+    open_folders: HashSet<i64>,
+    status_input: Option<Entity<TextInput>>,
     /// Scrolled up away from the newest messages.
     scrolled_up: bool,
     profile: Option<(Snowflake, Option<serde_json::Value>)>,
@@ -218,7 +222,12 @@ impl MainView {
                         if name == "READY" || name == "RESUMED" {
                             this.reconnecting = false;
                             this.connecting = false;
+                            let st = crate::config::Settings::load();
+                            this.client.gateway.set_presence(&st.status, Some(&st.custom_status));
                             cx.notify();
+                        }
+                        if name == "VOICE_STATE_UPDATE" {
+                            this.voice_sound(&data);
                         }
                         if name == "VOICE_STATE_UPDATE" || name == "VOICE_SERVER_UPDATE" {
                             this.on_voice_dispatch(&name, &data, cx);
@@ -304,6 +313,9 @@ impl MainView {
             unread_marker: None,
             menu: None,
             switcher: None,
+            inbox: None,
+            open_folders: HashSet::new(),
+            status_input: None,
             scrolled_up: false,
             profile: None,
             _voice_ticker: None,
@@ -642,6 +654,126 @@ impl MainView {
             }
         })
         .detach();
+    }
+
+    // ── Status, inbox, sounds ───────────────────────────────────────────────
+
+    fn voice_sound(&self, d: &serde_json::Value) {
+        let Some(v) = &self.voice else { return };
+        if !crate::config::Settings::load().sounds {
+            return;
+        }
+        let me = self.client.store.read().me.as_ref().map(|u| u.id.to_string());
+        if d["user_id"].as_str().map(String::from) == me {
+            return;
+        }
+        let ours = v.channel.to_string();
+        let joined = d["channel_id"].as_str() == Some(&ours);
+        // A leave shows up as channel_id null (or another channel) for someone who was here.
+        let was_here = self
+            .client
+            .store
+            .read()
+            .voice
+            .get(&serde_json::from_value::<Snowflake>(d["user_id"].clone()).unwrap_or_default())
+            .is_some_and(|vs| vs.channel_id == Some(v.channel));
+        if joined && !was_here {
+            dc_voice::audio::play(dc_voice::audio::Sound::Join);
+        } else if !joined && was_here {
+            dc_voice::audio::play(dc_voice::audio::Sound::Leave);
+        }
+    }
+
+    fn set_status(&mut self, status: &str, cx: &mut Context<Self>) {
+        let mut st = crate::config::Settings::load();
+        st.status = status.to_string();
+        st.save();
+        self.client.gateway.set_presence(status, Some(&st.custom_status));
+        cx.notify();
+    }
+
+    fn status_menu(&self) -> Vec<MenuItem> {
+        let mut items: Vec<MenuItem> = [("online", "Online"), ("idle", "Idle"), ("dnd", "Do Not Disturb"), ("invisible", "Invisible")]
+            .into_iter()
+            .map(|(id, label)| item(label, None, move |this, _, cx| this.set_status(id, cx)))
+            .collect();
+        items.push(item("Set Custom Status", Some(Icon::edit), |this, window, cx| {
+            let current = crate::config::Settings::load().custom_status;
+            let input = cx.new(|cx| {
+                let mut i = TextInput::new(cx, "What's happening?");
+                i.set_text(current, cx);
+                i
+            });
+            this._subs.push(cx.subscribe(&input, |this, input, _: &Submitted, cx| {
+                let text = input.read(cx).text();
+                let mut st = crate::config::Settings::load();
+                st.custom_status = text.clone();
+                st.save();
+                this.client.gateway.set_presence(&st.status, Some(&text));
+                this.status_input = None;
+                cx.notify();
+            }));
+            window.focus(&input.read(cx).focus_handle(cx));
+            this.status_input = Some(input);
+            cx.notify();
+        }));
+        items
+    }
+
+    fn render_status_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let input = self.status_input.clone()?;
+        Some(
+            div()
+                .id("status-backdrop")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ca(dc_themes::Color(0x000000), 0.6))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.status_input = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("status-card")
+                        .w(px(440.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(c(t.surface))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(c(t.header)).child("Set a custom status"))
+                        .child(ui::field(input, cx))
+                        .child(div().text_xs().text_color(c(t.muted)).child("Enter to save. Leave it empty to clear.")),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.inbox.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.inbox = Some(None);
+        let rest = self.client.rest.clone();
+        cx.spawn(async move |this, cx| {
+            let r = runtime::spawn(async move { rest.mentions().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.inbox.is_some() {
+                    this.inbox = Some(Some(r.unwrap_or_default()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     // ── Menus, shortcuts, message actions ───────────────────────────────────
@@ -1310,9 +1442,15 @@ impl MainView {
         let title = format!("{}{where_}", m.author.display_name());
         let body: String = format::resolve(&m.content, &s, m.guild_id).chars().take(200).collect();
         drop(s);
-        std::thread::spawn(move || {
-            let _ = notify_rust::Notification::new().appname("Driftcord").summary(&title).body(&body).show();
-        });
+        let st = crate::config::Settings::load();
+        if st.sounds {
+            dc_voice::audio::play(dc_voice::audio::Sound::Message);
+        }
+        if st.desktop_notifications && st.status != "dnd" {
+            std::thread::spawn(move || {
+                let _ = notify_rust::Notification::new().appname("Driftcord").summary(&title).body(&body).show();
+            });
+        }
     }
 
     fn set_friend(&mut self, user: Snowflake, add: bool) {
@@ -1370,6 +1508,7 @@ impl MainView {
     }
 
     fn jump_to(&mut self, ch: Snowflake, cx: &mut Context<Self>) {
+        self.inbox = None;
         self.pins = None;
         self.results = None;
         let guild = self.client.store.read().channels.get(&ch).and_then(|c| c.guild_id);
@@ -1380,7 +1519,9 @@ impl MainView {
     /// Pins or search results, shown as a panel on the right.
     fn render_side_results(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
-        let (title, msgs, loading) = if let Some((_, r)) = &self.results {
+        let (title, msgs, loading) = if let Some(r) = &self.inbox {
+            ("Mentions", r.clone().unwrap_or_default(), r.is_none())
+        } else if let Some((_, r)) = &self.results {
             ("Search results", r.clone().unwrap_or_default(), r.is_none())
         } else if let Some((_, p)) = &self.pins {
             ("Pinned messages", p.clone().unwrap_or_default(), p.is_none())
@@ -1444,6 +1585,7 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pins = None;
                                     this.results = None;
+                                    this.inbox = None;
                                     cx.notify();
                                 })),
                         ),
@@ -2042,7 +2184,9 @@ impl MainView {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let plugins = self.plugins.clone();
-        let view = cx.new(|cx| SettingsView::new(plugins, window, cx));
+        let rest = Some(self.client.rest.clone());
+        let me = self.client.store.read().me.clone();
+        let view = cx.new(|cx| SettingsView::new(plugins, rest, me, window, cx));
         self._subs.push(cx.subscribe(&view, |this, _, ev: &crate::settings_view::Event, cx| match ev {
             crate::settings_view::Event::Close => {
                 this.settings = None;
@@ -2671,29 +2815,87 @@ impl MainView {
         let s = self.client.store.read();
         let home_selected = self.guild.is_none();
         let dm_mentions: u32 = s.dms().iter().filter_map(|c| s.mentions.get(&c.id)).sum();
-        let guilds: Vec<AnyElement> = s
-            .guild_order
-            .iter()
-            .filter_map(|id| s.guilds.get(id))
-            .map(|g| {
-                let id = g.id;
-                let selected = self.guild == Some(id);
-                let unread = s.guild_channels(id).iter().any(|c| s.is_unread(c));
-                let mentions: u32 = s.channels.values().filter(|c| c.guild_id == Some(id)).filter_map(|c| s.mentions.get(&c.id)).sum();
-                let icon: AnyElement = match g.icon_url(96) {
-                    Some(url) => img(url).size_full().into_any_element(),
-                    None => div().text_color(c(t.text)).text_sm().child(ui::initials(&g.name)).into_any_element(),
-                };
-                rail_item(("guild", id.0), icon, selected, unread, mentions, cx)
-                    .tooltip(ui::tooltip(g.name.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_guild(Some(id), cx)))
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                        let items = this.guild_menu(id);
-                        this.open_menu(ev.position, items, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        let guild_button = |g: &dc_core::Guild, cx: &mut Context<Self>| -> AnyElement {
+            let id = g.id;
+            let selected = self.guild == Some(id);
+            let muted = s.muted_guilds.contains(&id);
+            let unread = !muted && s.guild_channels(id).iter().any(|c| s.is_unread(c) && !s.is_muted(c));
+            let mentions: u32 = s.channels.values().filter(|c| c.guild_id == Some(id)).filter_map(|c| s.mentions.get(&c.id)).sum();
+            let icon: AnyElement = match g.icon_url(96) {
+                Some(url) => img(url).size_full().into_any_element(),
+                None => div().text_color(c(t.text)).text_sm().child(ui::initials(&g.name)).into_any_element(),
+            };
+            rail_item(("guild", id.0), icon, selected, unread, mentions, cx)
+                .tooltip(ui::tooltip(g.name.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_guild(Some(id), cx)))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    let items = this.guild_menu(id);
+                    this.open_menu(ev.position, items, cx);
+                }))
+                .into_any_element()
+        };
+        let mut guilds: Vec<AnyElement> = Vec::new();
+        let mut placed: HashSet<Snowflake> = HashSet::new();
+        for f in &s.folders {
+            let members: Vec<&dc_core::Guild> = f.guilds.iter().filter_map(|g| s.guilds.get(g)).collect();
+            placed.extend(members.iter().map(|g| g.id));
+            match f.id {
+                Some(fid) if members.len() > 1 => {
+                    let open = self.open_folders.contains(&fid);
+                    let color = f.color.map(dc_themes::Color).unwrap_or(t.accent);
+                    let mentions: u32 = members
+                        .iter()
+                        .flat_map(|g| s.channels.values().filter(move |c| c.guild_id == Some(g.id)))
+                        .filter_map(|c| s.mentions.get(&c.id))
+                        .sum();
+                    let preview = div().size_full().p(px(6.)).flex().flex_wrap().gap(px(2.)).children(members.iter().take(4).map(|g| {
+                        div().size(px(16.)).rounded_md().overflow_hidden().bg(c(t.surface)).children(g.icon_url(32).map(|u| img(u).size_full()))
+                    }));
+                    let face: AnyElement = if open {
+                        icons::icon(Icon::folder, 22., c(color)).into_any_element()
+                    } else {
+                        preview.into_any_element()
+                    };
+                    let name = f.name.clone().unwrap_or_else(|| members.iter().take(3).map(|g| g.name.clone()).collect::<Vec<_>>().join(", "));
+                    let mut col = div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .when(open, |d| d.py_1().bg(ca(color, 0.15)).rounded_xl())
+                        .child(
+                            rail_item(("folder", fid as u64), face, false, false, if open { 0 } else { mentions }, cx)
+                                .tooltip(ui::tooltip(name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.open_folders.remove(&fid) {
+                                        this.open_folders.insert(fid);
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    if open {
+                        for g in &members {
+                            col = col.child(guild_button(g, cx));
+                        }
+                    }
+                    guilds.push(col.into_any_element());
+                }
+                _ => {
+                    for g in members {
+                        guilds.push(guild_button(g, cx));
+                    }
+                }
+            }
+        }
+        for id in &s.guild_order {
+            if placed.contains(id) {
+                continue;
+            }
+            if let Some(g) = s.guilds.get(id) {
+                guilds.push(guild_button(g, cx));
+            }
+        }
         let home_icon = icons::icon(Icon::message, 24., c(if home_selected { t.on_accent } else { t.header })).into_any_element();
         div()
             .id("rail")
@@ -3001,8 +3203,49 @@ impl MainView {
             .gap_2()
             .px_2()
             .bg(c(t.rail.mix(t.sidebar, 0.5)))
-            .child(ui::avatar(avatar, 32.))
-            .child(div().flex_1().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
+            .child({
+                let st = crate::config::Settings::load();
+                let status = match st.status.as_str() {
+                    "idle" => dc_core::Status::Idle,
+                    "dnd" => dc_core::Status::Dnd,
+                    "invisible" => dc_core::Status::Invisible,
+                    _ => dc_core::Status::Online,
+                };
+                div()
+                    .id("me-status")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(t.hover)))
+                    .child(div().relative().child(ui::avatar(avatar, 32.)).child(div().absolute().bottom(px(-2.)).right(px(-2.)).child(status_dot(status, cx))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(c(t.header)).child(name))
+                            .child(div().truncate().text_xs().text_color(c(t.muted)).child(if st.custom_status.is_empty() {
+                                match status {
+                                    dc_core::Status::Idle => "Idle".to_string(),
+                                    dc_core::Status::Dnd => "Do Not Disturb".to_string(),
+                                    dc_core::Status::Invisible => "Invisible".to_string(),
+                                    _ => "Online".to_string(),
+                                }
+                            } else {
+                                st.custom_status.clone()
+                            })),
+                    )
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let items = this.status_menu();
+                        this.open_menu(ev.position, items, cx);
+                    }))
+            })
             .child(ui::icon_button("mute", if self.self_mute { Icon::mic_off } else { Icon::mic }, if self.self_mute { "Unmute" } else { "Mute" }, self.self_mute.then_some(t.danger), cx).on_click(cx.listener(|this, _, _, cx| {
                 let m = !this.self_mute;
                 this.set_mute(m, cx)
@@ -3251,7 +3494,10 @@ impl MainView {
                     this.open_menu(ev.position, items.clone(), cx);
                 }))
             });
-        let gutter: AnyElement = if grouped {
+        let compact = crate::config::Settings::load().compact;
+        let gutter: AnyElement = if compact {
+            div().w(px(56.)).flex_none().pt(px(2.)).text_xs().text_color(c(t.muted)).child(format::short_time(msg.id)).into_any_element()
+        } else if grouped {
             div().w(px(40.)).flex_none().into_any_element()
         } else {
             let author = msg.author.id;
@@ -3400,6 +3646,10 @@ impl MainView {
                                 .on_click(cx.listener(move |this, _, _, _| this.toggle_mute(g, Some(chn)))),
                         )
                     })
+                    .child(
+                        ui::icon_button("inbox", Icon::inbox, "Mentions", self.inbox.is_some().then_some(t.header), cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inbox(cx))),
+                    )
                     .child(
                         ui::icon_button("pins", Icon::pin, "Pinned Messages", self.pins.is_some().then_some(t.header), cx)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_pins(cx))),
@@ -3608,6 +3858,7 @@ impl Render for MainView {
             .children(self.render_raw(cx))
             .children(self.render_profile(cx))
             .children(self.render_switcher(cx))
+            .children(self.render_status_dialog(cx))
             .children(self.render_menu(cx))
             .children(self.settings.clone().map(|s| div().absolute().size_full().child(s)))
     }

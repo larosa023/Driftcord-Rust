@@ -14,11 +14,15 @@ pub enum Event {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Profile,
     Appearance,
+    Notifications,
     Voice,
     Plugins,
     Updates,
     Windows,
+    Keybinds,
+    Advanced,
     Account,
 }
 
@@ -28,13 +32,142 @@ pub struct SettingsView {
     settings: Settings,
     notice: Option<SharedString>,
     devices: Option<(Vec<String>, Vec<String>)>,
+    rest: Option<dc_core::rest::Rest>,
+    me: Option<dc_core::User>,
+    display_name: gpui::Entity<crate::input::TextInput>,
+    bio: gpui::Entity<crate::input::TextInput>,
 }
 
 impl EventEmitter<Event> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(plugins: Arc<Registry>, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { plugins, tab: Tab::Appearance, settings: Settings::load(), notice: None, devices: None }
+    pub fn new(plugins: Arc<Registry>, rest: Option<dc_core::rest::Rest>, me: Option<dc_core::User>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let display_name = cx.new(|cx| {
+            let mut i = crate::input::TextInput::new(cx, "Display name");
+            if let Some(n) = me.as_ref().and_then(|u| u.global_name.clone()) {
+                i.set_text(n, cx);
+            }
+            i
+        });
+        let bio = cx.new(|cx| crate::input::TextInput::new(cx, "Tell people about yourself").multiline());
+        Self { plugins, tab: Tab::Account, settings: Settings::load(), notice: None, devices: None, rest, me, display_name, bio }
+    }
+
+    fn save_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(rest) = self.rest.clone() else { return };
+        let name = self.display_name.read(cx).text();
+        let bio = self.bio.read(cx).text();
+        self.notice = Some("Saving…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = crate::runtime::spawn(async move {
+                rest.update_profile(Some(&name), (!bio.is_empty()).then_some(bio.as_str())).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match r {
+                    Ok(()) => "Saved.".into(),
+                    Err(e) => format!("Couldn't save: {e}").into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_row(&self, id: &'static str, title: &'static str, note: &'static str, on: bool, f: impl Fn(&mut Settings) + 'static, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .p_3()
+            .rounded_md()
+            .bg(c(t.surface))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(c(t.header)).child(title))
+                    .child(div().text_sm().text_color(c(t.muted)).child(note)),
+            )
+            .child(ui::toggle(id, on, cx).on_click(cx.listener(move |this, _, _, cx| {
+                f(&mut this.settings);
+                this.settings.save();
+                cx.notify();
+            })))
+    }
+
+    fn render_profile_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .max_w(px(520.))
+            .child(section_title("Profile", cx))
+            .child(ui::label("DISPLAY NAME", cx))
+            .child(ui::field(self.display_name.clone(), cx))
+            .child(ui::label("ABOUT ME", cx))
+            .child(ui::field(self.bio.clone(), cx))
+            .child(div().text_xs().text_color(c(t.muted)).child("Leave About Me empty to keep your current one. Shift+Enter for a new line."))
+            .child(ui::button("save-profile", "Save Changes", cx).w(px(160.)).on_click(cx.listener(|this, _, _, cx| this.save_profile(cx))))
+            .children(self.notice.clone().map(|n| div().text_sm().text_color(c(t.muted)).child(n)))
+    }
+
+    fn render_notifications(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.settings;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Notifications", cx))
+            .child(self.toggle_row("desk", "Desktop notifications", "Pop-ups for DMs and mentions when you're not looking at that chat.", s.desktop_notifications, |s| s.desktop_notifications = !s.desktop_notifications, cx))
+            .child(self.toggle_row("snd", "Sounds", "A short sound for new messages and when people join or leave your call.", s.sounds, |s| s.sounds = !s.sounds, cx))
+            .child(div().text_sm().text_color(c(tokens(cx).muted)).child("Do Not Disturb (click your name at the bottom left) silences pop-ups. Muted channels never notify."))
+    }
+
+    fn render_keybinds(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let keys = [
+            ("Ctrl+K", "Quick switcher: jump to any channel or DM"),
+            ("Alt+Up / Alt+Down", "Previous / next channel"),
+            ("Up (empty message box)", "Edit your last message"),
+            ("Esc", "Close popups, cancel reply or edit, or mark the channel read"),
+            ("Enter / Shift+Enter", "Send / new line"),
+            ("Tab", "Pick the highlighted @mention, :emoji: or /command"),
+            ("Ctrl+,", "Open settings"),
+            ("Ctrl+Shift+M", "Mute (works anywhere in Windows)"),
+            ("Ctrl+Shift+D", "Deafen (works anywhere in Windows)"),
+            ("Ctrl+Alt+S", "—"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_title("Keybinds", cx))
+            .children(keys.into_iter().filter(|(_, d)| *d != "—").map(|(k, d)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .p_3()
+                    .rounded_md()
+                    .bg(c(t.surface))
+                    .child(div().w(px(220.)).flex_none().px_2().py_1().rounded_md().bg(c(t.rail)).font_family("Consolas").text_sm().text_color(c(t.header)).child(k))
+                    .child(div().text_sm().text_color(c(t.text)).child(d))
+            }))
+    }
+
+    fn render_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.settings;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_title("Advanced", cx))
+            .child(self.toggle_row("dev", "Developer Mode", "Adds Copy ID to right-click menus for messages, channels, servers and people.", s.developer_mode, |s| s.developer_mode = !s.developer_mode, cx))
     }
 
     fn set_theme(&mut self, id: String, cx: &mut Context<Self>) {
@@ -124,6 +257,55 @@ impl SettingsView {
                     .text_color(c(t.muted))
                     .child(format!("Add your own: drop a theme .json file into {}", crate::config::themes_dir().display())),
             )
+            .child(ui::label("ACCENT COLOR", cx))
+            .child({
+                let swatches: [Option<u32>; 10] = [None, Some(0x5865f2), Some(0x4fa3ff), Some(0x23a55a), Some(0xf0b232), Some(0xff8a4c), Some(0xf23f43), Some(0xe05a96), Some(0xa77bf3), Some(0x7cc4c9)];
+                let cur = self.settings.accent.clone();
+                div().flex().gap_2().children(swatches.into_iter().map(|sw| {
+                    let hex = sw.map(|v| format!("#{v:06x}"));
+                    let selected = hex == cur;
+                    let color = sw.map(dc_themes::Color).unwrap_or(cx.global::<ActiveTheme>().themes.iter().find(|x| x.id == active).map(|x| x.palette.accent).unwrap_or(t.accent));
+                    div()
+                        .id(SharedString::from(format!("accent-{}", hex.clone().unwrap_or_default())))
+                        .size(px(32.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(c(color))
+                        .border_2()
+                        .border_color(if selected { c(t.header) } else { c(t.border) })
+                        .when(sw.is_none(), |d| d.tooltip(ui::tooltip("Theme default")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.accent = hex.clone();
+                            this.settings.save();
+                            let theme = this.settings.theme.clone();
+                            ActiveTheme::set(cx, &theme, this.settings.accent.as_deref());
+                            cx.notify();
+                        }))
+                }))
+            })
+            .child(ui::label("ZOOM", cx))
+            .child({
+                let cur = self.settings.ui_scale;
+                div().flex().gap_2().children([0.9f32, 1.0, 1.1, 1.25].into_iter().map(|z| {
+                    let sel = (cur - z).abs() < 0.01;
+                    div()
+                        .id(SharedString::from(format!("zoom-{z}")))
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if sel { c(t.accent) } else { c(t.surface) })
+                        .text_color(if sel { c(t.on_accent) } else { c(t.text) })
+                        .child(format!("{}%", (z * 100.0).round()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.ui_scale = z;
+                            this.settings.save();
+                            cx.refresh_windows();
+                            cx.notify();
+                        }))
+                }))
+            })
+            .child(self.toggle_row("compact", "Compact mode", "Fit more messages on screen: times instead of avatars.", self.settings.compact, |s| s.compact = !s.compact, cx))
     }
 
     fn render_plugins(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -381,12 +563,56 @@ impl SettingsView {
     }
 
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let me = self.me.clone().unwrap_or_default();
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
+            .max_w(px(620.))
             .child(section_title("My Account", cx))
-            .child(ui::button("logout", "Log Out", cx).w(px(160.)).on_click(cx.listener(|_, _, _, cx| cx.emit(Event::LogOut))))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(c(t.surface))
+                    .child(div().h(px(80.)).bg(c(t.accent)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_4()
+                            .px_4()
+                            .mt(px(-36.))
+                            .pb_4()
+                            .child(div().rounded_full().border_4().border_color(c(t.surface)).child(ui::avatar(me.avatar_url(160), 80.)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .pb_2()
+                                    .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(c(t.header)).child(me.display_name().to_string()))
+                                    .child(div().text_sm().text_color(c(t.muted)).child(format!("@{}", me.username))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(ui::button("edit-profile", "Edit Profile", cx).w(px(160.)).on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Profile;
+                        cx.notify();
+                    })))
+                    .child(
+                        ui::button("logout", "Log Out", cx)
+                            .w(px(160.))
+                            .bg(c(t.danger))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::LogOut))),
+                    ),
+            )
     }
 }
 
@@ -398,9 +624,13 @@ fn section_title(text: &'static str, cx: &gpui::App) -> impl IntoElement {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Voice, "Voice & Audio"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Windows, "Windows Settings"), (Tab::Account, "My Account")];
+        let tabs = [(Tab::Account, "My Account"), (Tab::Profile, "Profile"), (Tab::Appearance, "Appearance"), (Tab::Notifications, "Notifications"), (Tab::Voice, "Voice & Video"), (Tab::Keybinds, "Keybinds"), (Tab::Plugins, "Plugins"), (Tab::Updates, "Updates"), (Tab::Windows, "Windows Settings"), (Tab::Advanced, "Advanced")];
         let content = match self.tab {
             Tab::Appearance => self.render_appearance(cx).into_any_element(),
+            Tab::Profile => self.render_profile_tab(cx).into_any_element(),
+            Tab::Notifications => self.render_notifications(cx).into_any_element(),
+            Tab::Keybinds => self.render_keybinds(cx).into_any_element(),
+            Tab::Advanced => self.render_advanced(cx).into_any_element(),
             Tab::Voice => self.render_voice(cx).into_any_element(),
             Tab::Plugins => self.render_plugins(cx).into_any_element(),
             Tab::Updates => self.render_updates(cx).into_any_element(),

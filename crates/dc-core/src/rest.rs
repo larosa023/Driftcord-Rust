@@ -319,6 +319,22 @@ impl Rest {
         Ok(())
     }
 
+    /// Recent messages that mention you.
+    pub async fn mentions(&self) -> Result<Vec<Message>, RestError> {
+        self.get("/users/@me/mentions?limit=25&roles=true&everyone=true").await
+    }
+
+    /// Change your display name and/or About Me.
+    pub async fn update_profile(&self, display_name: Option<&str>, bio: Option<&str>) -> Result<(), RestError> {
+        if let Some(n) = display_name {
+            self.send(Method::PATCH, "/users/@me", |b| b.json(&json!({ "global_name": n }))).await?;
+        }
+        if let Some(bio) = bio {
+            self.send(Method::PATCH, "/users/@me/profile", |b| b.json(&json!({ "bio": bio }))).await?;
+        }
+        Ok(())
+    }
+
     pub async fn pins(&self, channel: Snowflake) -> Result<Vec<Message>, RestError> {
         self.get(&format!("/channels/{channel}/pins")).await
     }

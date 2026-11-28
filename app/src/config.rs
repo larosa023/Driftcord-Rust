@@ -51,6 +51,15 @@ pub struct Settings {
     pub camera: usize,
     #[serde(default)]
     pub developer_mode: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub sounds: bool,
+    /// online / idle / dnd / invisible
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub custom_status: String,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
@@ -62,6 +71,9 @@ fn default_theme() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_status() -> String {
+    "online".into()
 }
 fn default_sensitivity() -> f32 {
     0.01
@@ -81,14 +93,24 @@ impl Settings {
         data_dir().join("settings.json")
     }
 
+    fn cache() -> &'static parking_lot::RwLock<Settings> {
+        static CACHE: std::sync::OnceLock<parking_lot::RwLock<Settings>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            let s = std::fs::read_to_string(Settings::path())
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            parking_lot::RwLock::new(s)
+        })
+    }
+
+    /// Current settings (read from disk once, then kept in memory).
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Self::cache().read().clone()
     }
 
     pub fn save(&self) {
+        *Self::cache().write() = self.clone();
         let _ = std::fs::create_dir_all(data_dir());
         if let Ok(t) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(Self::path(), t);

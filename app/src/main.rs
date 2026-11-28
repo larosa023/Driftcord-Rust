@@ -126,8 +126,10 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::tokens(cx);
+        let scale = config::Settings::load().ui_scale.clamp(0.8, 1.5);
+        window.set_rem_size(px(16. * scale));
         let body = match &self.screen {
             Screen::Starting => div().into_any_element(),
             Screen::Login(v) => v.clone().into_any_element(),
@@ -139,7 +141,7 @@ impl Render for Root {
             .flex_col()
             .bg(theme::c(t.chat))
             .font_family("Segoe UI")
-            .text_size(px(15.))
+            .text_size(gpui::rems(0.94))
             .child(title_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
     }

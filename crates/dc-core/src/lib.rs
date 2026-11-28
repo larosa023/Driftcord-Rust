@@ -5,6 +5,7 @@ pub mod commands;
 pub mod gateway;
 pub mod identity;
 pub mod model;
+pub mod proto;
 pub mod rest;
 pub mod store;
 

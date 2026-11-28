@@ -56,6 +56,8 @@ pub struct State {
     pub user_settings: Value,
     /// guild → our role ids
     pub my_roles: HashMap<Snowflake, Vec<Snowflake>>,
+    /// Server folders, in sidebar order.
+    pub folders: Vec<crate::proto::Folder>,
     /// Muted servers and channels.
     pub muted_guilds: std::collections::HashSet<Snowflake>,
     pub muted_channels: std::collections::HashSet<Snowflake>,
@@ -332,6 +334,16 @@ impl Store {
                     if let (Some(gid), Some(m)) = (guild_ids.get(i), members.as_array().and_then(|a| a.first())) {
                         let roles: Vec<Snowflake> = serde_json::from_value(m["roles"].clone()).unwrap_or_default();
                         s.my_roles.insert(*gid, roles);
+                    }
+                }
+                if let Some(b64) = d["user_settings_proto"].as_str() {
+                    s.folders = crate::proto::guild_folders(b64);
+                    let order: Vec<Snowflake> = s.folders.iter().flat_map(|f| f.guilds.clone()).collect();
+                    if !order.is_empty() {
+                        let mut rest: Vec<Snowflake> = s.guild_order.iter().copied().filter(|g| !order.contains(g)).collect();
+                        let mut new: Vec<Snowflake> = order.into_iter().filter(|g| s.guilds.contains_key(g)).collect();
+                        new.append(&mut rest);
+                        s.guild_order = new;
                     }
                 }
                 // Respect the user's folder order when present.

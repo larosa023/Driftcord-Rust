@@ -17,6 +17,12 @@ The single public release is cut when every box is checked.
 - [x] Go Live: screen/window picker, Windows Graphics Capture, OpenH264 encode with quality presets, system audio via WASAPI loopback, H.264 RTP packetizing, DAVE video encryption; watching streams with depacketizing, keyframe requests (PLI), decode and live view
 - [x] App: login screen, server rail, channel list with categories/unreads/mentions, DM list, voice members, chat with grouping, replies, edits, attachments, embeds, reactions, typing, infinite history scroll, settings (themes, plugins, updates, log out)
 
+## Polish pass (after first test)
+- [x] Line icons with tooltips, custom title bar, Discord-style channel rows, date separators, NEW line, Jump to Present
+- [x] Right-click menus (messages, channels, servers, people), message hover toolbar, Ctrl+K switcher, keyboard shortcuts
+- [x] Status picker and custom status, mentions inbox, server folders, sounds, compact mode, zoom, accent colors
+- [x] Settings: My Account, Profile editing, Notifications, Keybinds, Advanced (Developer Mode)
+
 ## To do
 - [x] Captcha window (WebView2 + hCaptcha) for password login
 - [x] Markdown: bold, italic, underline, strikethrough, spoilers, inline code, code blocks, quotes, headings, subtext, lists, links and masked links, mentions

@@ -114,6 +114,18 @@ impl GatewayHandle {
     pub fn voice_state(&self, guild: Option<String>, channel: Option<String>, mute: bool, deaf: bool) {
         self.send(GatewayCommand::VoiceState { guild_id: guild, channel_id: channel, self_mute: mute, self_deaf: deaf, self_video: false });
     }
+    /// Set online status and an optional custom status line.
+    pub fn set_presence(&self, status: &str, custom: Option<&str>) {
+        let activities = match custom.filter(|c| !c.trim().is_empty()) {
+            Some(text) => json!([{ "type": 4, "name": "Custom Status", "state": text }]),
+            None => json!([]),
+        };
+        self.send(GatewayCommand::Raw(json!({
+            "op": op::PRESENCE_UPDATE,
+            "d": { "status": status, "since": 0, "activities": activities, "afk": false }
+        })));
+    }
+
     /// Subscribe to a server's member list for `channel` (rows 0–99).
     pub fn subscribe_members(&self, guild: &str, channel: &str) {
         let mut channels = serde_json::Map::new();

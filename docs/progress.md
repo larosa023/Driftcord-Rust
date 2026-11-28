@@ -41,4 +41,5 @@ The single public release is cut when every box is checked.
 - [x] Tray icon, close-to-tray, open on startup (minimized), single instance
 - [x] Remember window size/position, global mute/deafen shortcuts
 - [x] Installer (per-user NSIS setup with Start menu entry and uninstaller), app icon, Hangar-ready (--quit, --uninstall, SHA256SUMS.txt; see docs/hangar.md)
-- [ ] Real-account test pass by Anthony (login, chat, calls, streaming)
+- [x] Real-account test pass by Anthony (it works)
+- [x] Releases: every push to main publishes v0.1.<n>; the built-in updater installs them

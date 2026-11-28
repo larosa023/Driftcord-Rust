@@ -1,9 +1,10 @@
 name: Build
 
-# Every push builds a Windows test exe and attaches it to the workflow run as
-# an artifact. Nothing is published publicly from here.
+# Test builds for branches other than main (main publishes real releases,
+# see release.yml). The exe is attached to the run as an artifact.
 on:
   push:
+    branches-ignore: [main]
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
   workflow_dispatch:

@@ -203,8 +203,27 @@ fn main() {
         dc_core::auth::forget_token();
         return;
     }
+    // Finish an update downloaded last time: swap in the new exe and relaunch.
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.with_extension("exe.new").exists() && dc_updater::apply_on_restart(&exe).is_ok() {
+            let _ = std::process::Command::new(&exe).args(args.iter().skip(1)).arg("--after-update").spawn();
+            return;
+        }
+        dc_updater::cleanup(&exe);
+    }
     // One copy at a time: a second launch just brings the first to the front.
-    let instance = single_instance::SingleInstance::new("driftcord-rust-instance").ok();
+    let mut instance = single_instance::SingleInstance::new("driftcord-rust-instance").ok();
+    // Right after an update the old copy may still be closing; give it a moment.
+    if args.iter().any(|a| a == "--after-update") {
+        for _ in 0..50 {
+            if instance.as_ref().is_none_or(|i| i.is_single()) {
+                break;
+            }
+            drop(instance.take());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            instance = single_instance::SingleInstance::new("driftcord-rust-instance").ok();
+        }
+    }
     if instance.as_ref().is_some_and(|i| !i.is_single()) {
         desktop::focus_existing();
         return;

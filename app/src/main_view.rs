@@ -246,14 +246,12 @@ impl MainView {
             }
         }));
 
-        // Updates.
-        let settings = crate::config::Settings::load();
-        if settings.auto_update {
-            tasks.push(cx.spawn(async move |this, cx| {
+        // Updates: check now and every 6 hours; download in the background.
+        tasks.push(cx.spawn(async move |this, cx| loop {
+            if crate::config::Settings::load().auto_update {
                 let found = runtime::spawn(async {
                     let http = reqwest::Client::new();
                     let exe = std::env::current_exe().ok()?;
-                    dc_updater::cleanup(&exe);
                     let up = dc_updater::check(&http, env!("CARGO_PKG_VERSION")).await.ok()??;
                     dc_updater::download(&http, &up, &exe).await.ok()?;
                     Some(up.version.to_string())
@@ -265,8 +263,9 @@ impl MainView {
                         cx.notify();
                     });
                 }
-            }));
-        }
+            }
+            cx.background_executor().timer(Duration::from_secs(6 * 3600)).await;
+        }));
 
         window.focus(&composer.read(cx).focus_handle(cx));
 
@@ -3688,7 +3687,29 @@ impl MainView {
             )
             .when(self.reconnecting, |d| d.child(banner("Reconnecting…", c(t.warning))))
             .when_some(self.update_ready.clone(), |d, v| {
-                d.child(banner(&format!("Driftcord {v} is ready. Restart to update."), c(t.success)))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_1()
+                        .bg(c(t.success))
+                        .text_sm()
+                        .text_color(gpui::white())
+                        .child(format!("Driftcord {v} is ready."))
+                        .child(
+                            div()
+                                .id("restart-update")
+                                .px_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .hover(|d| d.bg(ca(dc_themes::Color(0x000000), 0.2)))
+                                .child("Restart now")
+                                .on_click(|_, _, cx| restart_into_update(cx)),
+                        ),
+                )
             })
             .child(
                 div()
@@ -3960,6 +3981,15 @@ fn picker_shell(id: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
         .border_1()
         .border_color(c(t.border))
         .shadow_lg()
+}
+
+/// Swap in the downloaded update and start it, then quit this copy.
+fn restart_into_update(cx: &mut App) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if dc_updater::apply_on_restart(&exe).is_ok() {
+        let _ = std::process::Command::new(&exe).arg("--after-update").spawn();
+        cx.quit();
+    }
 }
 
 fn url_encode(s: &str) -> String {

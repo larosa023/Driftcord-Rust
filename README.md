@@ -4,9 +4,10 @@ A fully native Discord client for Windows, written in Rust and drawn on the GPU
 with [GPUI](https://www.gpui.rs/). No Electron and no web view for the app
 itself. It's the native sibling of [Driftcord](https://github.com/larosa023/Driftcord).
 
-**Status: in development. There is no public release yet.** The first release
-ships once everything in [docs/design.md](docs/design.md) works: chat, voice,
-streaming, themes, plugins and the updater.
+**Download:** grab **Driftcord-Setup.exe** from the
+[latest release](https://github.com/larosa023/Driftcord-Rust/releases/latest).
+Installed copies update themselves: every change pushed to `main` becomes a new
+release, and Driftcord downloads it in the background and offers a one-click restart.
 
 > ⚠️ Third-party Discord clients are against Discord's Terms of Service. Use at
 > your own risk. Not affiliated with Discord.
@@ -22,10 +23,6 @@ streaming, themes, plugins and the updater.
 | `crates/dc-plugins` | Built-in Vencord plugin ports, each toggleable, plus Vencord settings import |
 | `crates/dc-updater` | Self-updater using this repo's GitHub Releases |
 
-## Test builds
-
-Every push builds a Windows exe. Open the latest run under **Actions → Build**
-and download the `Driftcord-test-build-…` artifact.
 
 ## Building yourself (Windows)
 

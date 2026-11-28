@@ -1,16 +1,19 @@
 name: Release
 
-# The single public release. Run by hand (Actions → Release → Run workflow)
-# only when the full feature set in docs/design.md is done.
+# Every push to main publishes a new release (v0.1.<run number>). Installed
+# copies of Driftcord find it with the built-in updater and update themselves.
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release, e.g. 1.0.0 (must match Cargo.toml)"
-        required: true
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -19,18 +22,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
-      - name: Check version matches
+      - name: Set version
+        id: ver
         shell: bash
         run: |
-          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          [ "$v" = "${{ inputs.version }}" ] || { echo "Cargo.toml has $v"; exit 1; }
-      - run: cargo build --release -p driftcord
+          v="0.1.${{ github.run_number }}"
+          sed -i "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: cargo test -p dc-core -p dc-themes -p dc-plugins -p dc-updater -p dc-voice
+      - name: Build
+        run: cargo build --release -p driftcord
       - name: Package
         shell: bash
         run: |
           command -v makensis || choco install nsis -y --no-progress
           export PATH="$PATH:/c/Program Files (x86)/NSIS"
-          makensis -DVERSION=${{ inputs.version }} installer/driftcord.nsi
+          makensis -DVERSION=${{ steps.ver.outputs.version }} installer/driftcord.nsi
           cp target/release/Driftcord.exe Driftcord.exe
           sha256sum Driftcord.exe > Driftcord.exe.sha256
           sha256sum Driftcord.exe Driftcord-Setup.exe > SHA256SUMS.txt
@@ -39,6 +47,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ inputs.version }}" Driftcord-Setup.exe Driftcord.exe Driftcord.exe.sha256 SHA256SUMS.txt \
-            --title "Driftcord-Rust v${{ inputs.version }}" \
-            --notes "Native Rust Discord client for Windows 10/11. Download **Driftcord-Setup.exe** to install (or Driftcord.exe to run without installing); it updates itself. Windows may show a SmartScreen warning because the app isn't code-signed: click **More info → Run anyway**. Not affiliated with Discord. Third-party clients are against Discord's Terms of Service; use at your own risk."
+          v=${{ steps.ver.outputs.version }}
+          git log -1 --pretty=%B | grep -v -E '^(Co-Authored-By|Claude-Session):' > notes.md
+          printf '\n---\n**New here?** Download **Driftcord-Setup.exe** to install (or Driftcord.exe to run without installing). Installed copies update themselves.\n\nWindows may show a SmartScreen warning because the app is not code-signed: click **More info → Run anyway**. Not affiliated with Discord. Third-party clients are against Discord'"'"'s Terms of Service; use at your own risk.\n' >> notes.md
+          gh release create "v$v" Driftcord-Setup.exe Driftcord.exe Driftcord.exe.sha256 SHA256SUMS.txt \
+            --title "Driftcord v$v" --notes-file notes.md
